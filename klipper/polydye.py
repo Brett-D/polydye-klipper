@@ -44,12 +44,19 @@ FIRE_GAP = "polydye_fire_gap oid=%c words=%c"
 # (underruns) or the bus still busy (overruns), and its worst lateness and slowest column preparation in clock ticks.
 RUN = ("polydye_run oid=%c fault_static_string_id=%hu columns=%u warm_left=%u underruns=%u overruns=%u late_max=%u "
        "fill_max=%u")
-# The cartridge bus runs only at the stock PolyDye firmware's clock: its setup's divider of 1 acts as 2 on the board
-# (measured 2.82-2.83 MHz), so 2.857 MHz, not the 5.714 MHz it looks like on paper. One word of fire pulse is 1 / BUS_HZ
-# s (0.35 us). Klipper sets it on connect. polydye_set_clock numbers the clocks as CLOCK_NAMES: board firmware from
-# before the stock-only cleanup also had ours and half, and firmware without polydye_set_clock runs ours (OURS_HZ).
+# The cartridge bus runs at the stock PolyDye firmware's clock by default: its setup's divider of 1 acts as 2 on the
+# board (measured 2.82-2.83 MHz), so 2.857 MHz, not the 5.714 MHz it looks like on paper. One word of fire pulse is
+# 1 / BUS_HZ s (0.35 us). Klipper sets it on connect. polydye_set_clock numbers the clocks as CLOCK_NAMES: board
+# firmware from before the stock-only cleanup also had ours and half, and firmware without polydye_set_clock runs ours
+# (OURS_HZ).
 BUS_HZ, OURS_HZ = 2857142., 3333333.
-CLOCK_NAMES = ('ours', 'stock', 'half')
+CLOCK_NAMES = ('ours', 'stock', 'half', 'vendor115')
+# Bus profiles (polydye.cfg's bus_profile, POLYDYE_CARTRIDGE PROFILE) and the board clock each sets: stock2025feb, the
+# Feb-2025 stock firmware's (the default; "stock" is taken too), or vendor115, the vendor's published v1.15 source
+# (board firmware with POLYDYE_CLOCK_VENDOR115): the stock setup at 3.333 MHz (6 words = 1.80 us) with drive strength 0
+# on every cartridge line. The add-on's own pulse, column and warm-up figures are worked out at BUS_HZ, which is on the
+# safe side at the faster vendor115 clock (its pulses and columns are shorter); the board reports the real pulse.
+BUS_PROFILES = {'stock2025feb': 'stock', 'vendor115': 'vendor115'}
 # Longest fire pulse for live ink (the board's POLYDYE_PULSE_MAX_NS): 100 % of the heater energy of Sprite_tm's 1.8 us
 # at the cartridge's 16 V, at the 12.6 V the PolyDye high rail measures.
 PULSE_MAX_US = 2.9
@@ -143,6 +150,18 @@ RANDOM_PATTERN = 4
 RANDOM_KNOBS = ('DENSITY', 'REPEAT', 'COLORS', 'FIRST', 'LAST', 'PER_PULSE')
 RANDOM_FULL, RANDOM_REPEAT_MAX, RANDOM_PER_PULSE_MAX, COLOR_POSITIONS = 1024, 16, 12, 112
 STOCK_RANDOM = {'density': 255, 'repeat': 2, 'colors': 7, 'first': 14, 'last': 85, 'per_pulse': 0}
+# POLYDYE_REVIVE (board firmware with POLYDYE_REVIVE_MAX_NS, which takes polydye_spit_run's ext_words): a spit with
+# pulses longer than the live limit, for a head that ejects nothing within it (2026-11-29, after 3 days uncapped, at
+# every setting up to 2.8 us). On 2026-11-23 a marginal head ejected at 3.6 us with one heater per fire pulse where 3.0
+# and 3.3 us didn't, and right after it even the normal pulse printed for a while. PULSE_US from REVIVE_MIN_US to
+# REVIVE_MAX_US (to the nearest bus word, 0.35 us), REVIVE_US by default, for REVIVE_S seconds (at most the board's
+# POLYDYE_REVIVE_MAX_MS), every SPIT_PERIOD_US by default (the board holds a revive pulse to the warm-up's heater duty,
+# POLYDYE_REVIVE_MAX_DUTY_PPM), of the random pattern with REVIVE_RANDOM's settings unless given: one random heater of
+# positions 14-85 of every colour on every fire pulse, each column once. Never in a pass or a job, not during a print,
+# and the configured pulse is untouched: the long pulse is that one spit's own.
+REVIVE_US, REVIVE_MIN_US, REVIVE_MAX_US, REVIVE_S = 3.6, 3.0, 5.0, 3.
+REVIVE_RANDOM = dict(STOCK_RANDOM, repeat=1, per_pulse=1)
+REVIVE_SPOTS = ('here', 'sponge')
 COLOR_NAMES = ('cyan', 'magenta', 'yellow')
 # The board refuses live ink within 0.1 s of the boost turning on; POLYDYE_ENABLE keeps the next moves this far out.
 BOOST_SETTLE = 0.15
@@ -322,8 +341,19 @@ def clock_error(name):
     refused."""
     if name == 'stock':
         return None
+    if name == 'vendor115':
+        return "CLOCK=vendor115: it's a bus profile, set with POLYDYE_CARTRIDGE PROFILE=vendor115 or bus_profile"
     return "CLOCK=%s %s: the bus runs only at the stock clock (2.857 MHz)" % (
         name, "was removed" if name in CLOCK_NAMES else "is not a bus clock")
+
+
+def bus_profile_name(text):
+    """A bus profile's name (BUS_PROFILES) from polydye.cfg or PROFILE: "stock" is stock2025feb. Raises ValueError."""
+    name = text.strip().lower()
+    name = 'stock2025feb' if name == 'stock' else name
+    if name not in BUS_PROFILES:
+        raise ValueError("%s is not a bus profile: use %s" % (text, " or ".join(BUS_PROFILES)))
+    return name
 
 
 def pattern_error(name, patterns):
@@ -364,14 +394,20 @@ def parse_stripes(text):
     return stripes
 
 
-def pulse_us(words):
-    """Fire pulse length in us at the stock bus clock."""
-    return words * 1e6 / BUS_HZ
+def pulse_us(words, hz=BUS_HZ):
+    """Fire pulse length in us at the stock bus clock (or `hz`)."""
+    return words * 1e6 / hz
 
 
-def pulse_ns(words):
-    """Fire pulse length in whole ns at the stock bus clock, rounded up like the board's printcart_pulse_ns()."""
-    return -(-words * 10 ** 9 // int(BUS_HZ))
+def pulse_ns(words, hz=BUS_HZ):
+    """Fire pulse length in whole ns at the stock bus clock (or `hz`), rounded up like the board's
+    printcart_pulse_ns()."""
+    return -(-words * 10 ** 9 // int(hz))
+
+
+def pulse_words(us, hz=BUS_HZ):
+    """A fire pulse in us as whole bus words at the stock clock (or `hz`; 0.35 us each at stock), to the nearest."""
+    return int(math.floor(us * hz / 1e6 + 0.5))
 
 
 def pulse_energy_pct(us):
@@ -624,12 +660,12 @@ def random_column(k, r, plan=None):
     return bytes(col)
 
 
-def random_settings(gcmd, cmd):
-    """The random pattern's settings from DENSITY (%), REPEAT, COLORS, FIRST, LAST and PER_PULSE, the stock pattern's
-    for those not given; None if none is given."""
-    if all(gcmd.get(k, None) is None for k in RANDOM_KNOBS):
+def random_settings(gcmd, cmd, base=None):
+    """The random pattern's settings from DENSITY (%), REPEAT, COLORS, FIRST, LAST and PER_PULSE, `base`'s (the stock
+    pattern's by default) for those not given; None if none is given and there's no `base`."""
+    if base is None and all(gcmd.get(k, None) is None for k in RANDOM_KNOBS):
         return None
-    r = dict(STOCK_RANDOM)
+    r = dict(base or STOCK_RANDOM)
     density = gcmd.get_float('DENSITY', None, minval=0., maxval=100.)
     if density is not None:
         r['density'] = int(round(density * RANDOM_FULL / 100.))
@@ -683,16 +719,17 @@ def test_pass_data(pattern, columns, repeat=1, random=None):
     return b"".join(col * repeat for col in cols), columns * repeat
 
 
-def init_pulse_clock(oid, pulse_words, has_clock, stock_only):
+def init_pulse_clock(oid, pulse_words, has_clock, stock_only, clock='stock'):
     """polydye_set_pulse and polydye_set_clock commands to send on connect, in order: polydye.cfg's pulse, then the
-    stock clock.
+    bus profile's clock (`clock`: stock, or vendor115 on board firmware with it).
 
     Board firmware with POLYDYE_STOCK_ONLY runs only the stock clock and takes it as a no-op. Older board firmware may
     be at another clock (it booted on ours, or kept ours or half across a Klipper RESTART) and refuses any moment where
     the pulse would be over the limit. So it goes to ours first, the fastest clock, where any pulse within the limit at
     some clock is within it too; then a pulse within the limit at the stock clock, 6 words unless polydye.cfg sets one
     (9 words left from ours would be 3.15 us there, and 6-8 words set at half would be 3.6-4.8 us); then the stock
-    clock. Firmware without polydye_set_clock gets just the pulse, if set.
+    clock. Firmware without polydye_set_clock gets just the pulse, if set. Every pulse the add-on sets (6-8 words) is
+    within the limit at vendor115 too.
     """
     legacy = has_clock and not stock_only
     if pulse_words is None and legacy:
@@ -701,7 +738,7 @@ def init_pulse_clock(oid, pulse_words, has_clock, stock_only):
     if pulse_words is not None:
         cmds.append("polydye_set_pulse oid=%d words=%d" % (oid, pulse_words))
     if has_clock:
-        cmds.append("polydye_set_clock oid=%d stock=%d" % (oid, CLOCK_NAMES.index('stock')))
+        cmds.append("polydye_set_clock oid=%d stock=%d" % (oid, CLOCK_NAMES.index(clock)))
     return cmds
 
 
@@ -1850,6 +1887,11 @@ class PolyDye:
                                    "remove bus_clock from polydye.cfg"
                                    % (bus_clock, "was removed" if bus_clock in CLOCK_NAMES else "is not a bus clock"))
             logging.info("polydye: bus_clock: stock is the only bus clock now; it can go from polydye.cfg")
+        # The bus profile (BUS_PROFILES), sent on every connect: stock2025feb by default, or vendor115.
+        try:
+            self.bus_profile = bus_profile_name(config.get('bus_profile', 'stock2025feb'))
+        except ValueError as e:
+            raise config.error("[polydye] bus_profile: %s" % (e,))
         # Bus columns per inch along the pass and the pass speed: by default the stock firmware's cadence, 3,333 bus
         # columns per 100 mm (each 423 dpi image column twice) at 59.5 mm/s, a column every 504 us (stock: ~508 us).
         # Automatic head warm-up before a live pass when the head is cold (head_cold()); warm_seconds: 0 turns it off.
@@ -1938,7 +1980,10 @@ class PolyDye:
         # The board's warm-up limits (board firmware with POLYDYE_WARM_MAX_DUTY_PPM; older: WARM_OLD_*, no duty limit).
         self.warm_max_words, self.warm_max_us, self.warm_max_s = WARM_OLD_WORDS, WARM_OLD_US, WARM_OLD_S
         self.warm_duty_ppm = None
+        # The board's head revive limits (POLYDYE_REVIVE_MAX_NS, _DUTY_PPM, _MS, as ns, ppm and s); None: no revive.
+        self.revive_max_ns = self.revive_duty_ppm = self.revive_max_s = None
         self.set_clock_cmd = self.query_clock_cmd = None
+        self.vendor_clock = False  # board firmware with the vendor115 bus profile (POLYDYE_CLOCK_VENDOR115)
         self.set_fire_gap_cmd = self.query_fire_gap_cmd = None  # board firmware with the fire gap
         self.fire_gap_max = None  # its longest, in bus words (POLYDYE_FIRE_GAP_MAX)
         self.bus_hz_check = None  # (% fast, % slow) the board refuses to fire at; None: it doesn't check the clock
@@ -1972,6 +2017,7 @@ class PolyDye:
         gcode.register_command('POLYDYE_LEVEL', self.cmd_POLYDYE_LEVEL, desc=self.cmd_POLYDYE_LEVEL_help)
         gcode.register_command('POLYDYE_FIRE_TEST', self.cmd_POLYDYE_FIRE_TEST, desc=self.cmd_POLYDYE_FIRE_TEST_help)
         gcode.register_command('POLYDYE_SPIT', self.cmd_POLYDYE_SPIT, desc=self.cmd_POLYDYE_SPIT_help)
+        gcode.register_command('POLYDYE_REVIVE', self.cmd_POLYDYE_REVIVE, desc=self.cmd_POLYDYE_REVIVE_help)
         gcode.register_command('POLYDYE_WARM', self.cmd_POLYDYE_WARM, desc=self.cmd_POLYDYE_WARM_help)
         gcode.register_command('POLYDYE_PREWARM', self.cmd_POLYDYE_PREWARM, desc=self.cmd_POLYDYE_PREWARM_help)
         gcode.register_command('POLYDYE_PRIME', self.cmd_POLYDYE_PRIME, desc=self.cmd_POLYDYE_PRIME_help)
@@ -2038,6 +2084,11 @@ class PolyDye:
                     self.warm_max_us = constants['POLYDYE_WARM_MAX_NS'] / 1000.
                     self.warm_duty_ppm = int(constants['POLYDYE_WARM_MAX_DUTY_PPM'])
                     self.warm_max_s = constants['POLYDYE_WARM_MAX_MS'] / 1000.
+                # The head revive (ext_words, a spit's own longer pulse) came back with POLYDYE_REVIVE_MAX_NS.
+                if 'POLYDYE_REVIVE_MAX_NS' in constants:
+                    self.revive_max_ns = int(constants['POLYDYE_REVIVE_MAX_NS'])
+                    self.revive_duty_ppm = int(constants['POLYDYE_REVIVE_MAX_DUTY_PPM'])
+                    self.revive_max_s = constants['POLYDYE_REVIVE_MAX_MS'] / 1000.
             # Then the random pattern's knobs.
             fmt = "polydye_set_spit_random oid=%c density=%hu repeat=%c colors=%c first=%c last=%c per_pulse=%c"
             if self.mcu.try_lookup_command(fmt) is not None:
@@ -2050,6 +2101,8 @@ class PolyDye:
         # color_b_late and the stock bus clock came with the stock-firmware comparison.
         if self.mcu.try_lookup_command("polydye_query_clock oid=%c") is not None:
             self.set_clock_cmd = self.mcu.lookup_command("polydye_set_clock oid=%c stock=%c", cq=cq)
+            # The vendor115 bus profile came with POLYDYE_CLOCK_VENDOR115 (polydye_set_clock's number for it).
+            self.vendor_clock = int(constants.get('POLYDYE_CLOCK_VENDOR115', -1)) == CLOCK_NAMES.index('vendor115')
             self.query_clock_cmd = self.mcu.lookup_query_command("polydye_query_clock oid=%c", CLOCK, oid=self.oid,
                                                                  cq=cq)
             # The board's bus clock check (refuses to fire at a wrong clock) came with these constants.
@@ -2098,7 +2151,12 @@ class PolyDye:
         if self.cartridge_template is not None:
             self.mcu.add_config_cmd("polydye_set_template oid=%d template=%d"
                                     % (self.oid, BOARD_TEMPLATES.index(self.cartridge_template)), is_init=True)
-        for cmd in init_pulse_clock(self.oid, self.pulse_words, self.set_clock_cmd is not None, stock_only):
+        clock = BUS_PROFILES[self.bus_profile]
+        if clock != 'stock' and not self.vendor_clock:
+            raise self.printer.config_error(
+                "[polydye] bus_profile: %s needs newer PolyDye board firmware. Update it from the PolyDye page (Board "
+                "firmware: Update to bundled firmware), or remove bus_profile from polydye.cfg." % (self.bus_profile,))
+        for cmd in init_pulse_clock(self.oid, self.pulse_words, self.set_clock_cmd is not None, stock_only, clock):
             self.mcu.add_config_cmd(cmd, is_init=True)
 
     def _settle(self):
@@ -2868,11 +2926,12 @@ class PolyDye:
     cmd_POLYDYE_ENABLE_help = "Turn on the PolyDye boost (LIVE=1 also allows real ink; LIVE=0 is a dry run)"
 
     def _check_board_clock(self, gcmd, name, st):
-        """Refuses to go on from a board on a clock other than the stock one (older firmware's console can still switch
-        it): the add-on's pulse limit, column and warm-up timing are all worked out for the stock clock, so a setting
-        or test it allows could be over the limit there and shut the board down."""
+        """Refuses to go on from a board on a clock other than the stock one or vendor115 (older firmware's console can
+        still switch it): the add-on's pulse limit, column and warm-up timing are all worked out for the stock clock, so
+        a setting or test it allows could be over the limit at a slower clock and shut the board down. vendor115 is
+        faster, so they're on the safe side there."""
         clock = st.get('bus_clock')
-        if clock not in (None, 'stock'):
+        if clock not in (None, 'stock', 'vendor115'):
             raise gcmd.error("%s: the board runs the %s bus clock (set on its console?), but only the stock clock is "
                              "left: FIRMWARE_RESTART sets it back, and updating the board firmware from the PolyDye "
                              "page (Board firmware: Update to bundled firmware) removes the others" % (name, clock))
@@ -3983,9 +4042,10 @@ class PolyDye:
         self._respond_offsets(gcmd)
 
     cmd_POLYDYE_CARTRIDGE_help = ("Set the cartridge waveform template (TEMPLATE=color_b_late|black_a|black_b), "
-                                  "fire pulse (PULSE=6..8 bus words, 2.10-2.80 us at the stock clock) and fire gap "
-                                  "(GAP=0..16.8 us: F5 that much later after F3; 0 is the stock timing) until the "
-                                  "next restart; live ink must be off and the board idle")
+                                  "fire pulse (PULSE=6..8 bus words, 2.10-2.80 us at the stock clock), fire gap "
+                                  "(GAP=0..16.8 us: F5 that much later after F3; 0 is the stock timing) and bus "
+                                  "profile (PROFILE=stock2025feb|vendor115) until the next restart; live ink must be "
+                                  "off and the board idle")
 
     def cmd_POLYDYE_CARTRIDGE(self, gcmd):
         cmd = "POLYDYE_CARTRIDGE"
@@ -4008,8 +4068,18 @@ class PolyDye:
             if gap > self.fire_gap_max:
                 raise gcmd.error("%s: GAP is at most %.2f us (%d bus words)"
                                  % (cmd, fire_gap_us(self.fire_gap_max), self.fire_gap_max))
+        clock = gcmd.get('PROFILE', None)
+        if clock is not None:
+            try:
+                profile = bus_profile_name(clock)
+            except ValueError as e:
+                raise gcmd.error("%s: PROFILE=%s" % (cmd, e))
+            clock = BUS_PROFILES[profile]
+            if self.set_clock_cmd is None or (clock != 'stock' and not self.vendor_clock):
+                raise gcmd.error("%s: PROFILE=%s needs newer PolyDye board firmware; update it from the PolyDye page "
+                                 "(Board firmware: Update to bundled firmware)" % (cmd, profile))
         self._refuse_clock(gcmd, cmd)
-        if name is not None or pulse is not None or gap is not None:
+        if name is not None or pulse is not None or gap is not None or clock is not None:
             # The board refuses a change while powered or busy by shutting down; check first for a plain error.
             self.printer.lookup_object('toolhead').wait_moves()
             self._finish_restore(gcmd, cmd)  # then this change, not the other way round
@@ -4017,7 +4087,8 @@ class PolyDye:
             self._check_board_clock(gcmd, cmd, st)
             change = (name is not None and name != st['cartridge_template']) or (
                 pulse is not None and pulse != st['pulse_words']) or (
-                gap is not None and gap != st.get('fire_gap_words'))
+                gap is not None and gap != st.get('fire_gap_words')) or (
+                clock is not None and clock != st.get('bus_clock'))
             # A job's passes were capped for the fire gap when it was loaded (heater_slot()).
             if gap is not None and gap != st.get('fire_gap_words') and self.job is not None:
                 raise gcmd.error("%s: an ink job is loaded, its passes capped for the fire gap it was loaded with; "
@@ -4032,11 +4103,15 @@ class PolyDye:
                 raise gcmd.error("%s: %s" % (cmd, pulse_limit_error(st['pulse_words'])))
             if change and ((st['boost'] and self.boost_idle_s is None) or st['live'] or st['running'] or st['queued']):
                 raise gcmd.error("%s: turn PolyDye off (POLYDYE_DISABLE) and let queued passes finish before changing "
-                                 "the template, the pulse or the fire gap" % (cmd,))
+                                 "the template, the pulse, the fire gap or the bus profile" % (cmd,))
             self._send_cartridge(st, name, pulse, gap)
+            if clock is not None and clock != st.get('bus_clock'):
+                self.set_clock_cmd.send([self.oid, CLOCK_NAMES.index(clock)])
         st = self._fresh_status()
-        gcmd.respond_info("PolyDye %s (set cartridge_template, pulse_words%s in polydye.cfg to keep them after a "
-                          "restart)" % (cartridge_text(st), " and fire_gap_us" if self.set_fire_gap_cmd else ""))
+        keep = ['cartridge_template', 'pulse_words'] + (['fire_gap_us'] if self.set_fire_gap_cmd else []) + (
+            ['bus_profile'] if self.vendor_clock else [])
+        gcmd.respond_info("PolyDye %s (set %s and %s in polydye.cfg to keep them after a restart)"
+                          % (cartridge_text(st), ", ".join(keep[:-1]), keep[-1]))
 
     def _check_template(self, gcmd, cmd, template):
         """Refuses a template the add-on doesn't offer (one removed in the stock-only cleanup, say) or the board
@@ -4327,20 +4402,56 @@ class PolyDye:
     def cmd_POLYDYE_WARM(self, gcmd):
         self._spit(gcmd, "POLYDYE_WARM", warm_only=True)
 
-    def _spit(self, gcmd, cmd, warm_only):
-        """POLYDYE_SPIT, or with warm_only POLYDYE_WARM: a warm-up and no spit columns."""
+    cmd_POLYDYE_REVIVE_help = ("LIVE INK, no motion, can burn out nozzles: revive a head that ejects nothing within "
+                               "the live limit with a spit of longer pulses, PULSE_US (3.0-5.0, default 3.6; whole "
+                               "bus words) for SECONDS (max 3), every PERIOD_US (1000), of one random heater on every "
+                               "fire pulse (PER_PULSE=1, COLORS, FIRST, LAST, DENSITY, REPEAT), here or AT=sponge, "
+                               "optionally after a WARM s warm-up; the configured pulse stays as it is, and passes "
+                               "never use these pulses. Not during a print; needs CONFIRM=1")
+
+    def cmd_POLYDYE_REVIVE(self, gcmd):
+        self._spit(gcmd, "POLYDYE_REVIVE", warm_only=False, revive=True)
+
+    def _spit(self, gcmd, cmd, warm_only, revive=False):
+        """POLYDYE_SPIT; with warm_only POLYDYE_WARM, a warm-up and no spit columns; with revive POLYDYE_REVIVE, a spit
+        of the random pattern with its own longer pulse (REVIVE_*), standing here or at the wipe sponge."""
         if self.spit_cmd is None:
             raise gcmd.error("%s: the PolyDye board firmware is too old; update it from the PolyDye page "
                              "(Board firmware)" % (cmd,))
-        if not warm_only and gcmd.get_int('EXTENDED', 0, minval=0, maxval=1):
-            raise gcmd.error("%s: EXTENDED was removed (stock baseline): the fire pulse is at most %.1f us (%d words)"
+        if revive and self.revive_max_ns is None:
+            raise gcmd.error("%s: needs newer PolyDye board firmware (the head revive); update it from the PolyDye "
+                             "page (Board firmware: Update to bundled firmware)" % (cmd,))
+        if not (warm_only or revive) and gcmd.get_int('EXTENDED', 0, minval=0, maxval=1):
+            raise gcmd.error("%s: EXTENDED was removed (stock baseline): the fire pulse is at most %.1f us (%d words); "
+                             "POLYDYE_REVIVE fires longer pulses for a head that ejects nothing"
                              % (cmd, PULSE_MAX_US, PULSE_MAX))
         self._refuse_clock(gcmd, cmd)
+        revive_words, at, where, hz = 0, 'here', "where the cartridge is", BUS_HZ
+        if revive:
+            knobs = "the random pattern's DENSITY, REPEAT, COLORS, FIRST, LAST, PER_PULSE"
+            for option, instead in (('PULSE', "PULSE_US"), ('EXTENDED', "PULSE_US"), ('PATTERN', knobs)):
+                if gcmd.get(option, None) is not None:
+                    raise gcmd.error("%s: no %s here: use %s" % (cmd, option, instead))
+            us = gcmd.get_float('PULSE_US', REVIVE_US, minval=REVIVE_MIN_US, maxval=REVIVE_MAX_US)
+            # In whole words at the board's bus clock (the stock one's 0.35 us, or vendor115's 0.30 us).
+            hz = self._fresh_status().get('bus_hz') or BUS_HZ
+            revive_words = pulse_words(us, hz)
+            if pulse_ns(revive_words, hz) > self.revive_max_ns:
+                raise gcmd.error("%s: PULSE_US=%g is %d words, %.2f us at the board's bus clock; this board firmware "
+                                 "takes at most %.2f us" % (cmd, us, revive_words, pulse_us(revive_words, hz),
+                                                            self.revive_max_ns / 1000.))
+            at = gcmd.get('AT', 'here').lower()
+            if at not in REVIVE_SPOTS:
+                raise gcmd.error("%s: AT must be %s" % (cmd, " or ".join(REVIVE_SPOTS)))
         if warm_only:
             warm = gcmd.get_float('SECONDS', 2., above=0., maxval=WARM_MAX_S)
             seconds, period = 0., None
         else:
-            seconds = gcmd.get_float('SECONDS', 2., above=0., maxval=SPIT_MAX_S)
+            if revive:
+                seconds = gcmd.get_float('SECONDS', min(REVIVE_S, self.revive_max_s), above=0.,
+                                         maxval=self.revive_max_s)
+            else:
+                seconds = gcmd.get_float('SECONDS', 2., above=0., maxval=SPIT_MAX_S)
             warm = gcmd.get_float('WARM', 0., minval=0., maxval=WARM_MAX_S)
             period = gcmd.get_int('PERIOD_US', None, minval=1, maxval=65535)
         if warm > self.warm_max_s + 1e-9:
@@ -4353,17 +4464,29 @@ class PolyDye:
             if wanted and self.spit_run_cmd is None:
                 raise gcmd.error("%s: %s needs newer PolyDye board firmware; update it from the PolyDye page (Board "
                                  "firmware: Update to bundled firmware)" % (cmd, option))
-        random = None if warm_only else random_settings(gcmd, cmd)
-        # The stock pattern by default, where the board has it, at the stock firmware's column period.
+        random = None if warm_only else random_settings(gcmd, cmd, REVIVE_RANDOM if revive else None)
+        # The stock pattern by default, where the board has it, at the stock firmware's column period. A revive fires
+        # the random pattern (PATTERN=stock with knobs), every SPIT_PERIOD_US by default.
         stock_ok = 'stock' in self.spit_patterns
-        pattern = 'all' if warm_only else gcmd.get('PATTERN', 'stock' if stock_ok or random else 'all').lower()
+        pattern = ('all' if warm_only else 'stock' if revive
+                   else gcmd.get('PATTERN', 'stock' if stock_ok or random else 'all').lower())
         if pattern_error(pattern, SPIT_PATTERNS):
             raise gcmd.error("%s: %s" % (cmd, pattern_error(pattern, SPIT_PATTERNS)))
-        if period is None and pattern == 'stock' and stock_ok:
+        if period is None and pattern == 'stock' and stock_ok and not revive:
             period = STOCK_PERIOD_US
         # The board's column limit holds whatever the period, so a shorter period means a shorter spit.
         column_period = period or SPIT_PERIOD_US
         columns = 0 if warm_only else max(1, int(round(seconds * 1e6 / column_period)))
+        if revive:
+            # The board holds a revive's pulse to a heater duty (its shortest period) and its length to revive_max_s,
+            # in whole us: rounding must not take it over.
+            duty_min = -(-pulse_ns(revive_words, hz) * 1000 // self.revive_duty_ppm)
+            if column_period < duty_min:
+                raise gcmd.error("%s: PERIOD_US=%d is too short for %.2f us pulses: a revive's heater duty is at most "
+                                 "%.2f %%, so its period must be at least %d us"
+                                 % (cmd, column_period, pulse_us(revive_words, hz), self.revive_duty_ppm / 1e4,
+                                    duty_min))
+            columns = max(1, min(columns, int(round(self.revive_max_s * 1e6)) // column_period))
         if columns > SPIT_MAX_COLUMNS:
             raise gcmd.error("%s: at a %d us column period a spit test lasts at most %.2f s (%d columns)"
                              % (cmd, column_period, SPIT_MAX_COLUMNS * column_period / 1e6, SPIT_MAX_COLUMNS))
@@ -4379,24 +4502,32 @@ class PolyDye:
                              "(Board firmware: Update to bundled firmware)" % (cmd, pattern))
         name = gcmd.get('TEMPLATE', None)
         name = None if name is None else name.lower()
-        pulse = None if warm_only else gcmd.get_int('PULSE', None)
+        pulse = None if warm_only or revive else gcmd.get_int('PULSE', None)
         if pulse is not None and pulse_range_error(pulse):
             raise gcmd.error("%s: %s" % (cmd, pulse_range_error(pulse)))
         if pattern == 'stock':
-            # The stock firmware's timing unless asked otherwise: color_b_late, 6 words (2.10 us).
+            # The stock firmware's timing unless asked otherwise: color_b_late, 6 words (2.10 us). A revive keeps the
+            # configured pulse: it fires its own.
             name = name or STOCK_TEMPLATE
-            if pulse is None:
+            if pulse is None and not revive:
                 pulse = PULSE_MIN
         if name is not None:
             self._check_template(gcmd, cmd, name)
             if pattern == 'stock' and name.startswith('black'):
-                raise gcmd.error("%s: PATTERN=stock is for a colour cartridge template" % (cmd,))
+                raise gcmd.error("%s: %s is for a colour cartridge template"
+                                 % (cmd, "the head revive" if revive else "PATTERN=stock"))
         warm_words = warm_period = None
         if warm:
             # Bounded by the pulse length in _warm_plan, where older board firmware gets the update hint.
             warm_words = gcmd.get_int('WARM_PULSE', None, minval=1)
             warm_period = gcmd.get_int('WARM_PERIOD_US', None, minval=1, maxval=65535)
         if gcmd.get_int('CONFIRM', 0) != 1:
+            if revive:
+                raise gcmd.error("POLYDYE_REVIVE fires %.2f us pulses, over the %.1f us live limit, with live ink "
+                                 "(they can burn out nozzles): %s, then run it again with CONFIRM=1"
+                                 % (pulse_us(revive_words, hz), PULSE_MAX_US,
+                                    "it fires over the wipe sponge" if at == 'sponge'
+                                    else "hold a folded paper towel under the cartridge"))
             if warm_only:
                 raise gcmd.error("POLYDYE_WARM heats every nozzle's heater with the boost on: fit the cartridge over a "
                                  "folded paper towel, then run it again with CONFIRM=1")
@@ -4412,7 +4543,7 @@ class PolyDye:
         self._check_current_pulse(gcmd, cmd, st)
         before = (st['cartridge_template'], st['pulse_words'])
         # The columns have to fit their period: a longer pulse makes a longer column.
-        fire_words = pulse if pulse is not None else before[1]
+        fire_words = revive_words or (pulse if pulse is not None else before[1])
         gap = st.get('fire_gap_words') or 0
         if period is not None and period < min_spit_period_us(fire_words, gap):
             raise gcmd.error("%s: PERIOD_US=%d is too short for a pulse of %d words%s: the column takes %d us on the "
@@ -4425,10 +4556,13 @@ class PolyDye:
         pattern_no = RANDOM_PATTERN if random is not None else SPIT_PATTERNS[pattern]
         pattern_text = random_text(random) if random is not None else TEST_PATTERN_TEXT[pattern]
         board = {}
-        what = "warm-up" if warm_only else "spit test"
+        what = "warm-up" if warm_only else "head revive" if revive else "spit test"
+        back = None
         try:
             self.testing = True
             self._live_off()
+            if at == 'sponge':
+                back, where = self._go_to_warm_spot(gcmd, cmd, None, 1, 'sponge')
             if name is not None or pulse is not None:
                 self.printer.lookup_object('gcode').run_script_from_command(
                     "POLYDYE_CARTRIDGE" + (" TEMPLATE=%s" % (name,) if name else "")
@@ -4440,17 +4574,24 @@ class PolyDye:
             board = st
             if warm:
                 gcmd.respond_info("PolyDye %s" % (warm_text(warm_columns, warm_words, warm_period),))
-            if not warm_only:
+            if revive:
+                us = pulse_us(revive_words, hz)
+                gcmd.respond_info("PolyDye head revive %s: %d columns (%s) %s, %.1f s, with %d-word pulses of %.2f us "
+                                  "(%.0f %% energy; the live limit is %.1f us), cartridge template %s"
+                                  % (where, columns, pattern_text, spit_rate_text(column_period),
+                                     columns * column_period / 1e6, revive_words, us, pulse_energy_pct(us),
+                                     PULSE_MAX_US, st['cartridge_template']))
+            elif not warm_only:
                 gcmd.respond_info("PolyDye spit test: %d %s columns %s, %s"
                                   % (columns, pattern_text, spit_rate_text(column_period), cartridge_text(st)))
             if random is not None:
                 self.spit_random_cmd.send([self.oid, random['density'], random['repeat'], random['colors'],
                                            random['first'], random['last'], random['per_pulse']])
-            # The board starts it no sooner than 0.1 s after the boost came on. polydye_spit_run's ext_words is always
-            # 0: it was the removed extended spit test's pulse.
+            # The board starts it no sooner than 0.1 s after the boost came on. polydye_spit_run's ext_words is 0 but
+            # for a revive: that spit's own pulse.
             if period is not None or warm or random is not None:
-                self.spit_run_cmd.send([self.oid, columns, pattern_no, 0, column_period, warm_columns, warm_words or 0,
-                                        warm_period or 0])
+                self.spit_run_cmd.send([self.oid, columns, pattern_no, revive_words, column_period, warm_columns,
+                                        warm_words or 0, warm_period or 0])
             else:
                 self.spit_cmd.send([self.oid, columns, pattern_no])
             end = reactor.monotonic() + seconds + warm + 5.
@@ -4476,10 +4617,18 @@ class PolyDye:
         finally:
             self.testing = False
             self._restore_after_test(before)
+            if back is not None:
+                self._back_from_warm_spot(gcmd, back)
         st = self._fresh_status()
         run = self._last_run()
         if run is not None:
             gcmd.respond_info("PolyDye board: %s" % (run_text(run),))
+        if revive:
+            # The long pulse was the spit's own: the board is still at its configured settings.
+            gcmd.respond_info("PolyDye head revive done (faults=%d); the board is at %s. Check the head with "
+                              "POLYDYE_SPIT (the stock pattern and pulse) over a fresh spot"
+                              % (st['faults'], cartridge_text(dict(st, bus_hz_measured=None))))
+            return
         # The bus rate the board measured is that of the spit's last column: it goes with the settings it fired with.
         # Compare the settings, not the text, to tell whether they were put back to something else.
         settings = ('cartridge_template', 'pulse_words')

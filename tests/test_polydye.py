@@ -33,6 +33,8 @@ def bare_polydye():
     pd.clean_seconds = polydye.CLEAN_S
     pd.set_fire_gap_cmd = pd.query_fire_gap_cmd = pd.fire_gap_max = pd.restore_pending = None
     pd.last_status, pd.last_heat = {}, None
+    pd.bus_profile, pd.vendor_clock = 'stock2025feb', False
+    pd.revive_max_ns = pd.revive_duty_ppm = pd.revive_max_s = None
     return pd
 
 
@@ -360,6 +362,7 @@ class FakeBoard:
     def __init__(self):
         self.boost = self.live = False
         self.template, self.pulse = 'color_b_late', 6
+        self.clock = 'stock'  # bus profile's clock: stock or vendor115
         self.measured = None
         self.gap = None  # fire gap in words; None: board firmware without one
         self.sent = []
@@ -370,9 +373,10 @@ class FakeBoard:
             self.violations.append(self.pulse)
 
     def status(self):
+        hz = polydye.BUS_HZ if self.clock == 'stock' else 3333333.
         st = {'boost': self.boost, 'live': self.live, 'running': False, 'queued': 0, 'faults': 0,
               'cartridge_template': self.template, 'pulse_words': self.pulse,
-              'pulse_us': round(polydye.pulse_us(self.pulse), 2), 'bus_clock': 'stock', 'bus_hz': polydye.BUS_HZ,
+              'pulse_us': round(polydye.pulse_us(self.pulse, hz), 2), 'bus_clock': self.clock, 'bus_hz': hz,
               'bus_hz_measured': self.measured}
         if self.gap is not None:
             st.update(fire_gap_words=self.gap, fire_gap_us=polydye.fire_gap_us(self.gap))
@@ -555,7 +559,7 @@ class TestCleanup(unittest.TestCase):
         # the gap it was loaded with), a column too long for the pass period, board firmware without the gap.
         for setup, params, error in (
                 (None, dict(GAP=17.), r"GAP is at most 16.80 us \(48 bus words\)"),
-                (lambda pd, board: setattr(board, 'live', True), dict(GAP=7.), "turn PolyDye off .* or the fire gap"),
+                (lambda pd, board: setattr(board, 'live', True), dict(GAP=7.), "turn PolyDye off .* the fire gap"),
                 (lambda pd, board: setattr(pd, 'job', {}), dict(GAP=7.), "an ink job is loaded"),
                 (lambda pd, board: setattr(pd, 'pass_speed', 75.), dict(GAP=16.8),
                  "makes the column 407 us on the bus, more than the 400 us pass column period"),
@@ -568,6 +572,134 @@ class TestCleanup(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, error):
                 pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(**params))
             self.assertEqual((board.gap, board.sent), (0, []), error)
+
+    @staticmethod
+    def with_vendor(pd, board):
+        """Board firmware with the vendor115 bus profile: polydye_set_clock 3, refused with live ink on."""
+        def send(args):
+            if board.live:
+                board.violations.append(('clock', args[1]))
+            board.clock = polydye.CLOCK_NAMES[args[1]]
+            board.sent.append(('clock', args[1]))
+        pd.vendor_clock = True
+        pd.set_clock_cmd = types.SimpleNamespace(send=send)
+
+    def test_cartridge_sets_the_bus_profile(self):
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_vendor(pd, board)
+        replies = []
+        gcmd = self.gcmd(PROFILE='Vendor115')
+        gcmd.respond_info = replies.append
+        pd.cmd_POLYDYE_CARTRIDGE(gcmd)
+        self.assertEqual((board.clock, board.sent), ('vendor115', [('clock', 3)]))
+        # The board reports the pulse at its clock: 6 words are 1.80 us at vendor115's 3.333 MHz.
+        self.assertIn("fire pulse 6 words = 1.80 us", replies[-1])
+        self.assertIn("bus clock vendor115 (3.333 MHz)", replies[-1])
+        self.assertIn("pulse_words and bus_profile in polydye.cfg", replies[-1])
+        # Tests and live ink go on at vendor115; back to stock with stock or stock2025feb.
+        self.spit(pd, board, SECONDS=1., PATTERN='all')
+        pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(PROFILE='stock'))
+        self.assertEqual((board.clock, board.sent[-1], board.violations), ('stock', ('clock', 1), []))
+        # Refused with nothing sent: not a profile, live ink on, board firmware without vendor115.
+        for setup, profile, error in (
+                (None, 'fast', "PROFILE=fast is not a bus profile: use stock2025feb or vendor115"),
+                (lambda pd, board: setattr(board, 'live', True), 'vendor115', "turn PolyDye off .* the bus profile"),
+                (lambda pd, board: setattr(pd, 'vendor_clock', False), 'vendor115',
+                 "PROFILE=vendor115 needs newer PolyDye board firmware")):
+            pd, board = self.make(fail_on="NOTHING")
+            self.with_vendor(pd, board)
+            if setup:
+                setup(pd, board)
+            with self.assertRaisesRegex(RuntimeError, error):
+                pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(PROFILE=profile))
+            self.assertEqual((board.clock, board.sent), ('stock', []), error)
+        with self.assertRaisesRegex(RuntimeError, "CLOCK=vendor115: it's a bus profile, set with POLYDYE_CARTRIDGE "
+                                                  "PROFILE=vendor115"):
+            pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(CLOCK='vendor115'))
+
+    @staticmethod
+    def with_revive(pd):
+        """Board firmware with the head revive's limits (POLYDYE_REVIVE_MAX_NS, _DUTY_PPM, _MS)."""
+        pd.revive_max_ns, pd.revive_duty_ppm, pd.revive_max_s = 5000, 5800, 3.
+
+    def revive(self, pd=None, board=None, **params):
+        if pd is None:
+            pd, board = self.make(fail_on="NOTHING")
+            self.with_revive(pd)
+        return self.spit(pd, board, command='cmd_POLYDYE_REVIVE', **params)
+
+    def test_revive_fires_long_sparse_pulses_and_keeps_the_configured_pulse(self):
+        board, replies, sent = self.revive()
+        # 3.6 us is 10 words (3.50 us) at the stock clock; one random heater of positions 14-85 of every colour on every
+        # fire pulse, each column once, 3 s at 1 kHz, the pulse in polydye_spit_run's ext_words.
+        self.assertEqual(sent, [('random', 255, 1, 7, 14, 85, 1), ('run', 3000, polydye.RANDOM_PATTERN, 10, 1000, 0, 0,
+                                                                     0)])
+        self.assertIn("POLYDYE_CARTRIDGE TEMPLATE=color_b_late", board.sent)
+        self.assertFalse([s for s in board.sent if isinstance(s, str) and "PULSE=" in s])
+        self.assertEqual(replies[0], "PolyDye head revive where the cartridge is: 3000 columns (random: 1 heater on "
+                                     "every fire pulse of positions 14-85 of cyan/magenta/yellow, each column once) at "
+                                     "1000 Hz, 3.0 s, with 10-word pulses of 3.50 us (121 % energy; the live limit is "
+                                     "2.9 us), cartridge template color_b_late")
+        self.assertIn("head revive done (faults=0); the board is at cartridge template color_b_late, fire pulse 6 "
+                      "words = 2.10 us", replies[-1])
+        self.assertEqual((board.boost, board.live, board.pulse, board.violations), (False, False, 6, []))
+
+    def test_revive_pulse_period_and_length(self):
+        # Brett's ladder: 3.0, 3.6, 4.2, 4.8 us to the nearest word; 5.0 us is 14 words (4.90 us) too.
+        for us, words in ((3.0, 9), (3.6, 10), (4.2, 12), (4.8, 14), (5.0, 14)):
+            _, _, sent = self.revive(PULSE_US=us)
+            self.assertEqual(sent[-1][3], words, us)
+        # A revive's heater duty is the warm-up's, 0.58 %: 4.90 us needs a period of 845 us or more.
+        with self.assertRaisesRegex(RuntimeError, "PERIOD_US=844 is too short for 4.90 us pulses: a revive's heater "
+                                                  "duty is at most 0.58 %, so its period must be at least 845 us"):
+            self.revive(PULSE_US=4.9, PERIOD_US=844)
+        _, _, sent = self.revive(PULSE_US=4.9, PERIOD_US=845, SECONDS=1.)
+        self.assertEqual(sent[-1][1:5], (1183, polydye.RANDOM_PATTERN, 14, 845))
+        # At most the board's 3 s, in whole us: 3 s every 1016 us rounds to 2953 columns, 3.000248 s.
+        _, _, sent = self.revive(PERIOD_US=1016)
+        self.assertEqual(sent[-1][1], 2952)
+        # The random pattern's knobs: e.g. the stock pattern's density, every column twice.
+        _, _, sent = self.revive(PER_PULSE=0, DENSITY=24.9, REPEAT=2, COLORS='c')
+        self.assertEqual(sent[0], ('random', 255, 2, 1, 14, 85, 0))
+        # At vendor115's 3.333 MHz a word is 0.30 us: 3.6 us is 12 words.
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_revive(pd)
+        board.clock = 'vendor115'
+        _, replies, sent = self.revive(pd, board)
+        self.assertEqual(sent[-1][3], 12)
+        self.assertIn("12-word pulses of 3.60 us", replies[0])
+
+    def test_revive_refusals(self):
+        for setup, params, error in (
+                (lambda pd, board: setattr(pd, 'revive_max_ns', None), {},
+                 "POLYDYE_REVIVE: needs newer PolyDye board firmware \\(the head revive\\)"),
+                (None, dict(PULSE=10), "POLYDYE_REVIVE: no PULSE here: use PULSE_US"),
+                (None, dict(PATTERN='all'), "POLYDYE_REVIVE: no PATTERN here"),
+                (None, dict(AT='bed'), "POLYDYE_REVIVE: AT must be here or sponge"),
+                (None, dict(TEMPLATE='black_a'), "the head revive is for a colour cartridge template"),
+                (lambda pd, board: setattr(board, 'print_state', 'printing'), {}, "not during a print"),
+                (None, dict(CONFIRM=0), "POLYDYE_REVIVE fires 3.50 us pulses, over the 2.9 us live limit, with live "
+                                        "ink \\(they can burn out nozzles\\): hold a folded paper towel under the "
+                                        "cartridge")):
+            pd, board = self.make(fail_on="NOTHING")
+            self.with_revive(pd)
+            if setup:
+                setup(pd, board)
+            with self.assertRaisesRegex(RuntimeError, error):
+                self.revive(pd, board, **params)
+            self.assertEqual(board.sent, [], error)
+
+    def test_revive_at_the_sponge_goes_there_and_back(self):
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_revive(pd)
+        pd._go_to_warm_spot = lambda gcmd, cmd, start, direction, position=None: (
+            board.sent.append(('go', position)) or ((1., 2., 3.), "over the wipe sponge (X=230.0)"))
+        pd._back_from_warm_spot = lambda gcmd, back: board.sent.append(('back', back)) or True
+        board, replies, sent = self.revive(pd, board, AT='sponge')
+        self.assertEqual(board.sent[board.sent.index(('mode', 0, 0)) + 1], ('go', 'sponge'))
+        self.assertEqual(board.sent[-1], ('back', (1., 2., 3.)))
+        self.assertLess(board.sent.index(('mode', 1, 1)), board.sent.index(('mode', 0, 0), 2))
+        self.assertTrue(replies[0].startswith("PolyDye head revive over the wipe sponge (X=230.0): 3000 columns"))
 
     def test_fire_test_error_turns_off_and_restores(self):
         pd, board = self.make(fail_on="POLYDYE_PASS")
@@ -673,7 +805,7 @@ class TestCleanup(unittest.TestCase):
         for run, message in (
                 (lambda: pd.cmd_POLYDYE_SPIT(self.gcmd(SECONDS=1., PULSE=8, EXTENDED=1, CONFIRM=1)),
                  "^POLYDYE_SPIT: EXTENDED was removed \\(stock baseline\\): the fire pulse is at most 2.9 us \\(8 "
-                 "words\\)$"),
+                 "words\\); POLYDYE_REVIVE fires longer pulses for a head that ejects nothing$"),
                 (lambda: pd.cmd_POLYDYE_SPIT(self.gcmd(SECONDS=1., CLOCK='ours', CONFIRM=1)),
                  "^POLYDYE_SPIT: CLOCK=ours was removed: the bus runs only at the stock clock \\(2.857 MHz\\)$"),
                 (lambda: pd.cmd_POLYDYE_WARM(self.gcmd(SECONDS=1., CLOCK='Half', CONFIRM=1)),
@@ -771,7 +903,7 @@ class TestCleanup(unittest.TestCase):
         pd.spit_run_cmd = types.SimpleNamespace(send=lambda args: sent.append(('run',) + tuple(args[1:])))
         if has_random:
             pd.spit_random_cmd = types.SimpleNamespace(send=lambda args: sent.append(('random',) + tuple(args[1:])))
-        gcmd = self.gcmd(CONFIRM=1, **params)
+        gcmd = self.gcmd(**dict(dict(CONFIRM=1), **params))
         replies = []
         gcmd.respond_info = replies.append
         getattr(pd, command)(gcmd)
@@ -1976,13 +2108,14 @@ STOCK_ONLY = {'POLYDYE_STOCK_ONLY': 1, 'POLYDYE_SOFT_RESET': 1, 'POLYDYE_SPIT_PA
 class BuildConfig(unittest.TestCase):
     """What the board offers, and the settings sent on every connect."""
 
-    def build(self, constants, pulse_words=None, template=None, missing=(), fire_gap=None):
+    def build(self, constants, pulse_words=None, template=None, missing=(), fire_gap=None, bus_profile='stock2025feb'):
         """_build_config on board firmware with these constants and every command but those starting with `missing`;
         returns (pd, the polydye_set_* commands sent on connect) or (pd, the config error)."""
         class ConfigError(Exception):
             pass
         pd = bare_polydye()
         pd.oid, pd.cartridge_template, pd.pulse_words, pd.fire_gap = 0, template, pulse_words, fire_gap
+        pd.bus_profile = bus_profile
         pd.spit_patterns = pd.templates = ()
         pd.spit_run_cmd = pd.spit_random_cmd = None
         pd.warm_max_words, pd.warm_max_us, pd.warm_max_s = polydye.WARM_OLD_WORDS, polydye.WARM_OLD_US, polydye.WARM_OLD_S
@@ -2077,6 +2210,27 @@ class BuildConfig(unittest.TestCase):
         st = self.status(pd)
         self.assertEqual((st['templates'], st['spit_patterns']), (['black_a', 'black_b'], ['all']))
         self.assertFalse(st['auto_warm']['available'])  # the page says it needs newer firmware
+
+    def test_the_bus_profile_goes_on_every_connect(self):
+        vendor = dict(STOCK_ONLY, POLYDYE_CLOCK_VENDOR115=3)
+        pd, sent = self.build(vendor, 7, bus_profile='vendor115')
+        self.assertEqual(sent, ["polydye_set_pulse oid=0 words=7", "polydye_set_clock oid=0 stock=3"])
+        pd, sent = self.build(vendor)
+        self.assertEqual((sent, pd.vendor_clock), (["polydye_set_clock oid=0 stock=1"], True))
+        # Older board firmware runs only the stock profile.
+        pd, error = self.build(STOCK_ONLY, bus_profile='vendor115')
+        self.assertIn("bus_profile: vendor115 needs newer PolyDye board firmware. Update it from the PolyDye page "
+                      "(Board firmware: Update to bundled firmware), or remove bus_profile from polydye.cfg", error)
+        self.assertEqual(polydye.bus_profile_name(" Stock "), 'stock2025feb')
+        with self.assertRaisesRegex(ValueError, "fast is not a bus profile: use stock2025feb or vendor115"):
+            polydye.bus_profile_name("fast")
+
+    def test_the_head_revive_follows_the_board(self):
+        pd, _ = self.build(STOCK_ONLY)
+        self.assertEqual((pd.revive_max_ns, pd.revive_duty_ppm, pd.revive_max_s), (None, None, None))
+        pd, _ = self.build(dict(STOCK_ONLY, POLYDYE_REVIVE_MAX_NS=5000, POLYDYE_REVIVE_MAX_DUTY_PPM=5800,
+                                POLYDYE_REVIVE_MAX_MS=3000))
+        self.assertEqual((pd.revive_max_ns, pd.revive_duty_ppm, pd.revive_max_s), (5000, 5800, 3.))
 
     def test_board_firmware_that_leaves_usb_on_reset_is_flagged(self):
         pd, _ = self.build(STOCK_ONLY)

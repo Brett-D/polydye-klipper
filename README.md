@@ -22,7 +22,9 @@ minutes unused turn it off. Everything else (the all-nozzle pattern, the stock p
 to 2.80 µs, the black templates) is an opt-in experiment checked against that baseline. This needs this add-on's
 bundled board firmware; leave `cartridge_template`, `pulse_words`, `dpi` and `pass_speed` unset in `polydye.cfg` to get
 it. The other experiments (other clocks and templates, `mid` and `sparse`, `EXTENDED`) were removed: see
-[Removed in the stock-only cleanup](#removed-in-the-stock-only-cleanup).
+[Removed in the stock-only cleanup](#removed-in-the-stock-only-cleanup). Two opt-ins came after it: the
+[head revive](#head-revive) (`POLYDYE_REVIVE`, the extended spit's long pulses back for a head that ejects nothing) and
+the [vendor115 bus profile](#bus-profiles) (the vendor's published v1.15 bus timing).
 
 Licence: GPLv3.
 
@@ -246,6 +248,7 @@ offset_y: -8.7
 #cartridge_template:  # color_b_late, black_a or black_b; default: the board's own (color_b_late)
 #pulse_words:         # fire pulse in bus words (0.35 us each): 6-8 (2.10-2.80 us); default: the board's own (6)
 #fire_gap_us:         # us F5 fires later after F3 than stock, 0-16.8 (see "Fire gap"); default: the board's own (0)
+#bus_profile: stock2025feb  # or vendor115 (see "Bus profiles"), sent on every connect
 #dpi: 847             # bus columns per inch along the pass (stock: 3,333 per 100 mm, each image column twice)
 #pass_speed: 59.5     # mm/s (stock's F3570: a column every 504 us at 847)
 #travel_speed: 150    # mm/s, moves to the start of each pass
@@ -307,14 +310,34 @@ refuses longer settings, and ones under 1.8 µs, with a plain error (in `polydye
 test and the spit test), and board firmware with `POLYDYE_PULSE_MAX_NS` refuses them too. Messages show each pulse's
 energy in % of that reference.
 
-**Bus clock.** The cartridge bus runs only at the stock PolyDye firmware's clock: 40 MHz crystal, integer divider 1
-and pixel divider 7, with no blank cycles. On paper that is 5.714 MHz, but a divider of 1 is outside what ESP-IDF
-allows and the LCD treats it as 2: the board measures 2.82–2.83 MHz, so 2.857 MHz, and a pulse word lasts 0.35 µs.
-Klipper sends `polydye_set_clock stock=1` on every connect: a no-op for current board firmware, and older firmware
-that booted on our old clock (3.333 MHz) switches to stock, after a pulse within the limit there (polydye.cfg's, or 6
-words). The board measures the rate from each column it sends, and `printer.polydye.bus_hz_measured` and the Board
-card show it. `bus_clock: stock` in `polydye.cfg` is still taken (it changes nothing; you can remove it); any other
-`bus_clock` stops Klipper with "remove bus_clock from polydye.cfg".
+**Bus clock.** The cartridge bus runs at the stock PolyDye firmware's clock by default: 40 MHz crystal, integer
+divider 1 and pixel divider 7, with no blank cycles. On paper that is 5.714 MHz, but a divider of 1 is outside what
+ESP-IDF allows and the LCD treats it as 2: the board measures 2.82–2.83 MHz, so 2.857 MHz, and a pulse word lasts
+0.35 µs. Klipper sends `polydye_set_clock stock=1` on every connect (`stock=3` with `bus_profile: vendor115`, see "Bus
+profiles"): a no-op for current board firmware, and older firmware that booted on our old clock (3.333 MHz) switches to
+stock, after a pulse within the limit there (polydye.cfg's, or 6 words). The board measures the rate from each column
+it sends, and `printer.polydye.bus_hz_measured` and the Board card show it. `bus_clock: stock` in `polydye.cfg` is
+still taken (it changes nothing; you can remove it); any other `bus_clock` stops Klipper with "remove bus_clock from
+polydye.cfg".
+
+#### Bus profiles
+
+The PolyDye vendor published its firmware source on 2026-11-29 (v1.15). Read as a behaviour reference (no code
+copied), its bus differs from the Feb-2025 stock binary this add-on copies in two settings: pixel divider 6 instead of
+7, so a 3.333 MHz bus where 6 words are 1.80 µs (Sprite_tm's pulse) instead of 2.10 µs, and drive strength 0 on every
+cartridge line instead of 1 on the logic lines and 3 on F3/F5. Its changelog for v1.14 says nozzles fire more
+reliably. Both are bus profiles (board firmware with `POLYDYE_CLOCK_VENDOR115`):
+
+- `stock2025feb` (the default; `stock` is taken too): the stock binary's, as above.
+- `vendor115`: the vendor's v1.15. A pulse word is 0.30 µs, so `PULSE=6..8` are 1.80–2.40 µs; the board reports the
+  pulse at its clock (`pulse_us`, the Board card). The add-on's own column, period and warm-up figures are worked out
+  at the stock clock, which is on the safe side here.
+
+Set one with `bus_profile:` in `polydye.cfg` (sent on every connect), or until the next restart with
+`POLYDYE_CARTRIDGE PROFILE=vendor115` (or `stock2025feb`) to compare them at the nozzle check: like the pulse, only with
+live ink off and no passes queued. Everything then runs at it: spits, revives, fire tests, passes and prints. The board
+programs a profile's clock the way it sets the stock one at boot (the LCD peripheral reset and the clock register
+written in full) and measures it before every live run, refusing to fire at a wrong rate (see "Bus clock check").
 
 `POLYDYE_ENABLE LIVE=1` waits, through the move queue, until the boost has been on for 0.15 s before the next move,
 because the board refuses live ink sooner than 0.1 s after the boost comes on.
@@ -521,11 +544,12 @@ If anything would print a pass wrongly, Klipper stops with a readable reason, fo
 | `POLYDYE_ALIGN_PRINT [X=] [Y=] [Z=] [SPACING=8]` | **Live ink, on paper only.** The alignment page (see "Calibration prints"), its rows `SPACING` mm apart across the pass axis, the first at `X`, `Y` (default: centred where the cartridge reaches). Moves to `Z` first if given. Doesn't home (`PD_ALIGN_PRINT` does) |
 | `POLYDYE_ALIGN [CYAN=] [YELLOW=] [DIRECTION=] [CYAN_X=] [YELLOW_X=] [SAVE=1]` | The alignment page's readings, the block number where each row lines up (−16 to 16; e.g. −11.5 between two blocks): corrects the colour registration and `direction_trim` and stores them in `polydye.cfg` (`SAVE=0`: until the next restart only) |
 | `POLYDYE_OFFSET_PRINT [X=] [Y=] [LAYERS=5] [LAYER_HEIGHT=0.2] [GAP=1] [EXTRUDER_TEMP=] [BED_TEMP=] [FLOW=1] [IRON=1] [PLAQUE=1] [Z=]` | **PLA and live ink** (`pass_axis: y`). A PLA plaque with a cross-shaped groove in its top 3 layers, centred on `X`, `Y` (extrusion times `FLOW`, 0.5–1.5; its top ironed where the ink goes unless `IRON=0`), then labelled ink scales across the groove from `GAP` mm above the plaque; read them with `POLYDYE_OFFSET X_TICK= Y_TICK=` (see "Calibration prints"). Heats to `EXTRUDER_TEMP` and `BED_TEMP` if given, else needs the hotend's target set for PLA; the hotend and the part fan are off afterwards, also after an error. `PLAQUE=0` prints only the ink onto a plaque printed before, at `Z` (default: its top, `LAYERS` × `LAYER_HEIGHT`, plus `GAP`). Refused if the scales wouldn't stay 6.5 mm inside the plaque at the `dpi` and `nozzle_dpi` set. Doesn't home (`PD_OFFSET_PRINT` does) |
-| `POLYDYE_CARTRIDGE [TEMPLATE=color_b_late\|black_a\|black_b] [PULSE=6..8] [GAP=0..16.8]` | Switches the board's waveform template, fire pulse and fire gap (µs, see "Fire gap") until the next restart (to compare them at the nozzle check); without arguments, shows them and the bus clock. Only with live ink off and no passes queued (with older board firmware, the boost off too), and the gap not while an ink job is loaded: its passes were capped for the gap it loaded with |
+| `POLYDYE_CARTRIDGE [TEMPLATE=color_b_late\|black_a\|black_b] [PULSE=6..8] [GAP=0..16.8] [PROFILE=stock2025feb\|vendor115]` | Switches the board's waveform template, fire pulse, fire gap (µs, see "Fire gap") and bus profile (see "Bus profiles") until the next restart (to compare them at the nozzle check); without arguments, shows them and the bus clock. Only with live ink off and no passes queued (with older board firmware, the boost off too), and the gap not while an ink job is loaded: its passes were capped for the gap it loaded with |
 | `POLYDYE_UPLOAD_TEST_PASS [LAYER=0] [PASS=0] [COLUMNS=600] [PATTERN=alternate\|all\|none\|stock] [REPEAT=1] [DENSITY=] [COLORS=] [FIRST=] [LAST=] [PER_PULSE=]` | Uploads a test pass over the board's data port. `alternate` (the dry run's) fires every nozzle in every other column, `all` in every column and `none` in none; `stock` is the stock firmware's random pattern with its knobs (below; `REPEAT` defaults to 2 there, at most 16; colour cartridges only); `REPEAT` sends each column that many times in a row, so the pass has `COLUMNS` × `REPEAT` columns (at most 65535). Not during a print: it briefly blocks Klipper while it sends |
 | `POLYDYE_FIRE_TEST [X=70] [Y=60] [Z=] [SPACING=18] [STRIPES=…] [PATTERN=stock\|all] [DENSITY=] [REPEAT=] [COLORS=] [FIRST=] [LAST=] [PER_PULSE=] [WARM=0] [WARM_PULSE=] [WARM_PERIOD_US=] [COLUMNS=600] [UPLOAD=1] [LAYER=0] [PASS=0]` | **Live ink.** Prints one stripe per `TEMPLATE:PULSE` in `STRIPES` (e.g. `color_b_late:6,color_b_late:8`): a pass of `COLUMNS` columns along the pass axis, the stripes `SPACING` mm apart across it, the first at `X`, `Y`. The default is one stripe with the stock firmware's settings, `color_b_late:6`. `PATTERN=stock` (the default) prints the stock firmware's random pattern, the one that ejects ink on a cold head, with the spit test's knobs (below), on any board firmware: the add-on makes the columns. Without `WARM` each stripe's pass warms a cold head by itself (see "Automatic head warm-up"); `WARM` instead warms the head for that many seconds right before each stripe (its `POLYDYE_PASS WARM`, with the stripe's template, at the pass's warm spot, so only a short travel and the run-up come in between; board firmware with the warm-up), and `WARM=0` not at all. `UPLOAD=0` prints the pass already stored as `LAYER`, `PASS` instead. Moves to `Z` first if given. Refused during a print, also a paused one, and with a black stripe for `PATTERN=stock` (a colour pattern) before anything moves. Afterwards, also after an error, turns live ink off (and the boost too with older board firmware; with this add-on's bundled firmware the boost stays on, as stock keeps it, until `POLYDYE_DISABLE`, a shutdown or 30 min unused; see "Stock baseline") and puts the template, pulse and G-code state back. Doesn't home (`PD_FIRE_TEST` does) |
 | `POLYDYE_SPIT [SECONDS=2] [TEMPLATE=] [PULSE=] [PATTERN=stock\|all] [DENSITY=] [REPEAT=] [COLORS=] [FIRST=] [LAST=] [PER_PULSE=] [PERIOD_US=1000] [WARM=0] [WARM_PULSE=] [WARM_PERIOD_US=] CONFIRM=1` | **Live ink, no motion.** Fires like the stock firmware (`PATTERN=stock`, the default, with its knobs, see below) a column every 508 µs, or every nozzle (`all`) at 1 kHz, or a column every `PERIOD_US`, for `SECONDS` (at most 10, and at most 10000 columns) into a paper towel held under the cartridge, through the same waveform and safety checks as a pass, starting at least 0.1 s after the boost came on. Refused without `CONFIRM=1`, during a print (also a paused one) or with passes queued. Turns live ink off afterwards (and the boost too with older board firmware; see "Stock baseline") and puts the template and pulse back. `WARM` warms the head first, in the same board run (see below) |
 | `POLYDYE_WARM [SECONDS=2] [WARM_PULSE=] [WARM_PERIOD_US=] [TEMPLATE=] CONFIRM=1` | **Experimental, heaters on, no motion.** The head warm-up of `POLYDYE_SPIT WARM=` on its own (see below), at most 30 s |
+| `POLYDYE_REVIVE [PULSE_US=3.6] [SECONDS=3] [PERIOD_US=1000] [PER_PULSE=1] [COLORS=] [FIRST=] [LAST=] [DENSITY=] [REPEAT=1] [AT=here\|sponge] [WARM=0] [TEMPLATE=] CONFIRM=1` | **Live ink, pulses over the live limit, can burn out nozzles.** A spit with its own pulse of 3.0–5.0 µs for a head that ejects nothing within the limit (see "Head revive"), at most 3 s; the configured pulse stays as it is. Refused without `CONFIRM=1`, during a print or with passes queued |
 | `POLYDYE_LEVEL LINE=D1\|D2\|D3\|CSYNC\|S1..S5\|DCLK [STATE=high\|low\|off]` | Signal check, **cartridge out**: holds one cartridge line at its rail voltage (`high`) or 0 V for a multimeter; `STATE=off` puts every line LOW. Needs `POLYDYE_ENABLE LIVE=0` first and nothing queued. The fire lines are never held. A line goes back to LOW after 5 minutes, or when a pass is scheduled or PolyDye turns off |
 
 Macros (Mainsail's Macros panel, while the board is plugged in):
@@ -555,10 +579,10 @@ variable_length: 20
 `printer.polydye` (macros, Mainsail, the PolyDye page) has the board status, refreshed every 2 s: `boost`, `live`,
 `running`, `queued`, `passes`, `late_max_us`, `faults`, `store_count`, `store_free`, `cartridge_template`, `pulse_words`
 and `pulse_us` (`null` with older board firmware), and `level`: the signal-check line held, as `{line, state,
-remaining}` in seconds, or `null` (missing with older board firmware); and `bus_clock` (`stock`; older board firmware
-switched to another on its console says which), `bus_hz` (nominal) and `bus_hz_measured` (from the last column the
-board sent, `null` before one), missing with older board firmware. `pulse_us` is at the stock clock (2.857 MHz, also
-with board firmware that reports 5.714). `templates` lists the templates the board firmware offers (`color_b_late`,
+remaining}` in seconds, or `null` (missing with older board firmware); and `bus_clock` (`stock`, or `vendor115` with
+that bus profile; older board firmware switched to another on its console says which), `bus_hz` (nominal) and
+`bus_hz_measured` (from the last column the board sent, `null` before one), missing with older board firmware.
+`pulse_us` is at the board's bus clock (the stock clock's 2.857 MHz also with board firmware that reports 5.714). `templates` lists the templates the board firmware offers (`color_b_late`,
 `black_a`, `black_b`; without `polydye_set_clock` only the black ones) and `spit_patterns` the spit test's patterns
 (`all`, and `stock` with board firmware that also takes `PERIOD_US`); `spit_random` says whether the spit test takes the
 stock pattern's knobs, and `warm_max_us`, `warm_max_s` and `warm_duty_ppm` are the board's warm-up limits (`null` duty:
@@ -576,10 +600,12 @@ The add-on and its bundled board firmware keep the stock baseline and drop the d
 - the `mid` (positions 14–90) and `sparse` (one nozzle per fire pulse) patterns of the spit test, the fire test and
   `POLYDYE_UPLOAD_TEST_PASS`: use `stock` with its knobs (`PER_PULSE=1` for one heater per fire pulse) or `all`;
 - the extended spit test (`POLYDYE_SPIT EXTENDED=1`, pulses of 3–5 µs): the fire pulse is at most 2.9 µs (8 words).
+  Its long pulses came back as their own command, [`POLYDYE_REVIVE`](#head-revive).
 
 Old parameters are refused with a plain "removed" error before anything is sent to the board, and by the
 `POLYDYE_*` commands before anything moves (the `PD_FIRE_TEST` macro homes an unhomed printer first), e.g. `POLYDYE_SPIT: EXTENDED
-was removed (stock baseline): the fire pulse is at most 2.9 us (8 words)`, `POLYDYE_CARTRIDGE: TEMPLATE=deskjet was
+was removed (stock baseline): the fire pulse is at most 2.9 us (8 words); POLYDYE_REVIVE fires longer pulses for a head
+that ejects nothing`, `POLYDYE_CARTRIDGE: TEMPLATE=deskjet was
 removed (stock baseline): use color_b_late, black_a or black_b` or `[polydye] bus_clock: ours was removed: the board
 runs only the stock clock (2.857 MHz); remove bus_clock from polydye.cfg`. `CLOCK=stock`, `:stock` stripes,
 `EXTENDED=0` and `bus_clock: stock` are still taken and change nothing. Board firmware from before the cleanup (no
@@ -769,6 +795,36 @@ only ejects when it's hot, then spits about 2950 columns (each nozzle fires abou
 over the sponge, wipes the ink off the plate there and comes back. Keep the sponge damp. Then print the test page
 (`PD_TEST_PAGE`) again; a nozzle still missing after a few cleans is blocked for good. Capping the cartridge between
 prints, the third step, would need a parking spot on a damp sponge; there's none yet.
+
+### Head revive
+
+When the head ejects nothing at any setting within the live limit (2026-11-29: after 3 days uncapped, on two
+cartridges, nothing at 2.10–2.80 µs, any pattern, warm-ups up to 30 s), `POLYDYE_REVIVE` fires longer pulses than the
+limit allows, the way the first ink came out on 2026-11-23: a marginal head ejected at 3.6 µs with one heater per fire
+pulse where 3.0 and 3.3 µs didn't, and right after it even the normal pulse printed for a while (the long pulses heated
+the head and started the bubbles). It needs the bundled board firmware (`POLYDYE_REVIVE_MAX_NS`), `CONFIRM=1`, no print
+and no passes queued.
+
+- `PULSE_US` 3.0–5.0 (default 3.6), to the nearest bus word: at the stock clock 3.0 → 3.15 µs, 3.6 → 3.50, 4.2 →
+  4.20, 4.8 and 5.0 → 4.90 (at vendor115 words are 0.30 µs: 3.6 → 3.60). Up to 5.0 µs is about 172 % of the live
+  limit's energy, which can burn out nozzles: start low.
+- `SECONDS` up to 3 (the default), every `PERIOD_US` (1000). The board holds a revive's pulse to the warm-up's heater
+  duty, 0.58 % (4.90 µs needs a period of 845 µs or more), and to 3 s.
+- The random pattern with one random heater on every fire pulse (`PER_PULSE=1`) of positions 14–85 of every colour
+  (`COLORS`, `FIRST`, `LAST`), each column once (`REPEAT=1`); `PER_PULSE=0 DENSITY=24.9 REPEAT=2` is the stock pattern.
+- `AT=here` (the default: hold paper or a towel under the cartridge) or `AT=sponge`: up by `POLYDYE_WIPE`'s hop, over the
+  wipe sponge, and back afterwards. `WARM` warms the head first, in the same board run.
+
+The long pulse is the revive's own (`polydye_spit_run`'s `ext_words`): the board keeps its configured template and
+pulse, live ink goes off afterwards, and passes, prints and every other spit stay within 2.9 µs. A ladder on paper,
+each at its own spot and each followed by a stock check spit (`POLYDYE_SPIT SECONDS=1 CONFIRM=1`) at another:
+
+```
+POLYDYE_REVIVE PULSE_US=3.0 CONFIRM=1
+POLYDYE_REVIVE PULSE_US=3.6 CONFIRM=1
+POLYDYE_REVIVE PULSE_US=4.2 CONFIRM=1
+POLYDYE_REVIVE PULSE_US=4.8 CONFIRM=1
+```
 
 ### Test page
 
