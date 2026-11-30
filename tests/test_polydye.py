@@ -35,6 +35,9 @@ def bare_polydye():
     pd.last_status, pd.last_heat = {}, None
     pd.bus_profile, pd.bus_clocks = 'stock2025feb', ('stock',)
     pd.revive_max_ns = pd.revive_duty_ppm = pd.revive_max_s = None
+    pd.debug_max_ns = pd.debug_duty_ppm = pd.debug_max_s = pd.debug_max_words = None
+    pd.set_debug_cmd = pd.query_debug_cmd = None
+    pd.debug_limits = False
     return pd
 
 
@@ -754,6 +757,159 @@ class TestCleanup(unittest.TestCase):
                                                   "revive, so the cartridge stays over the sponge"):
             self.revive(pd, board, AT='sponge')
         self.assertEqual(board.sent[-1], ('stay', (1., 2., 3.)))
+
+    @staticmethod
+    def with_debug(pd, board, on=True):
+        """Board firmware with the debug limits (POLYDYE_DEBUG_MAX_*), switched on (polydye_set_debug) unless `on` is
+        False; switching them on with live ink on, or a pass queued, is a violation (a shutdown)."""
+        TestCleanup.with_revive(pd)
+        pd.debug_max_ns, pd.debug_duty_ppm, pd.debug_max_s, pd.debug_max_words = 8000, 30000, 10., 26
+        pd.warm_max_words, pd.warm_max_us, pd.warm_duty_ppm, pd.warm_max_s = 12, 2.9, 5800, 30.
+        board.debug = False
+
+        def send(args):
+            if args[1] and (board.live or board.print_state == 'printing'):
+                board.violations.append(('debug', args[1]))
+            board.debug = bool(args[1])
+            board.sent.append(('debug', args[1]))
+        pd.set_debug_cmd = types.SimpleNamespace(send=send)
+        pd.query_debug_cmd = types.SimpleNamespace(send=lambda args: {'limits': int(board.debug)})
+        pd.job = None
+        if on:
+            board.debug = pd.debug_limits = True
+
+    def test_debug_limits_switch_on_off_and_refusals(self):
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_debug(pd, board, on=False)
+        replies = []
+        gcmd = self.gcmd(LIMITS='override')
+        gcmd.respond_info = replies.append
+        # Nothing without CONFIRM=1, during a print or with a job loaded; the board never sees it.
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_DEBUG LIMITS=override lifts the board's firing limits .* up "
+                                                  "to 8.0 us .* at up to 3 % heater duty, revives up to 10 s: that can "
+                                                  "burn out the cartridge's heaters. Run it again with CONFIRM=1"):
+            pd.cmd_POLYDYE_DEBUG(gcmd)
+        board.print_state = 'printing'
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_DEBUG: not during a print"):
+            pd.cmd_POLYDYE_DEBUG(self.gcmd(LIMITS='override', CONFIRM=1))
+        board.print_state = 'standby'
+        pd.job = {}
+        with self.assertRaisesRegex(RuntimeError, "an ink job is loaded"):
+            pd.cmd_POLYDYE_DEBUG(self.gcmd(LIMITS='override', CONFIRM=1))
+        pd.job = None
+        with self.assertRaisesRegex(RuntimeError, "LIMITS must be override or normal"):
+            pd.cmd_POLYDYE_DEBUG(self.gcmd(LIMITS='max', CONFIRM=1))
+        self.assertEqual((board.sent, board.debug), ([], False))
+        # On: live ink goes off first (the board takes it only then), and the status says so.
+        board.boost = board.live = True
+        gcmd = self.gcmd(LIMITS='Override', CONFIRM=1)
+        gcmd.respond_info = replies.append
+        pd.cmd_POLYDYE_DEBUG(gcmd)
+        self.assertEqual((board.debug, pd.debug_limits, board.live, board.violations), (True, True, False, []))
+        self.assertLess(board.sent.index(('mode', 0, 0)), board.sent.index(('debug', 1)))
+        self.assertIn("DEBUG OVERRIDE (debug=on): POLYDYE_REVIVE, POLYDYE_SPIT and POLYDYE_WARM may fire pulses of up "
+                      "to 8.0 us (26 words at most) at up to 3 % heater duty, revives up to 10 s", replies[-1])
+        # Off whenever asked.
+        gcmd = self.gcmd(LIMITS='normal')
+        gcmd.respond_info = replies.append
+        pd.cmd_POLYDYE_DEBUG(gcmd)
+        self.assertEqual((board.debug, pd.debug_limits, board.sent[-1]), (False, False, ('debug', 0)))
+        self.assertEqual(replies[-1], "PolyDye firing limits: normal (debug=off)")
+        # Board firmware without them.
+        pd.set_debug_cmd = None
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_DEBUG: needs newer PolyDye board firmware \\(the debug "
+                                                  "limits\\)"):
+            pd.cmd_POLYDYE_DEBUG(self.gcmd(LIMITS='override', CONFIRM=1))
+
+    def test_debug_limits_raise_the_revive_to_8_us_10_s_and_3_percent(self):
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_revive(pd)
+        # Without them a revive stops at 5.0 us, and says how to go further.
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_REVIVE: PULSE_US=5.6: 16 words \\(5.60 us at the stock "
+                                                  "clock\\) is over the head revive's 5.00 us"):
+            self.revive(pd, board, PULSE_US=5.6)
+        self.with_debug(pd, board, on=False)
+        with self.assertRaisesRegex(RuntimeError, "longer pulses need the debug limits \\(POLYDYE_DEBUG "
+                                                  "LIMITS=override CONFIRM=1\\)"):
+            self.revive(pd, board, PULSE_US=5.6)
+        self.with_debug(pd, board)
+        # PULSE_US to the nearest word: 8.0 us is 23 words (8.05 us) at the stock clock, over the ceiling, so 7.7 us
+        # (22 words) is the longest there; 10 s at 1 kHz.
+        with self.assertRaisesRegex(RuntimeError, "PULSE_US=8: 23 words \\(8.05 us at the stock clock\\) is over the "
+                                                  "debug limits' 8.00 us: the longest is 22 words \\(7.70 us\\)$"):
+            self.revive(pd, board, PULSE_US=8.0)
+        _, replies, sent = self.revive(pd, board, PULSE_US=7.7, SECONDS=10.)
+        self.assertEqual(sent[-1], ('run', 10000, polydye.RANDOM_PATTERN, 22, 1000, 0, 0, 0))
+        self.assertIn("with 22-word pulses of 7.70 us", replies[0])
+        self.assertIn("DEBUG LIMITS", replies[0])
+        self.assertEqual((board.pulse, board.violations), (6, []))
+        # 3 % heater duty: 7.70 us every 257 us; the column (349 us at the stock clock) needs more anyway.
+        with self.assertRaisesRegex(RuntimeError, "PERIOD_US=256 is too short for 7.70 us pulses: the debug limits' "
+                                                  "heater duty is at most 3.00 %, so its period must be at least 257 "
+                                                  "us"):
+            self.revive(pd, board, PULSE_US=7.7, PERIOD_US=256)
+        with self.assertRaisesRegex(RuntimeError, "PERIOD_US=300 is too short for a pulse of 22 words: the column "
+                                                  "takes 329 us on the bus, so the period must be at least 349 us"):
+            self.revive(pd, board, PULSE_US=7.7, PERIOD_US=300)
+        # At nov23's 3.333 MHz a word is 0.30 us: 7.8 us is 26 words, the longest the template holds.
+        board.clock = 'nov23'
+        _, replies, sent = self.revive(pd, board, PULSE_US=7.8, SECONDS=1.)
+        self.assertEqual(sent[-1][3], 26)
+        self.assertIn("26-word pulses of 7.80 us", replies[0])
+        with self.assertRaisesRegex(RuntimeError, "the longest is 26 words \\(7.80 us\\)"):
+            self.revive(pd, board, PULSE_US=8.0)
+
+    def test_debug_limits_let_a_spit_fire_its_own_long_pulse(self):
+        pd, board = self.make(fail_on="NOTHING")
+        # Without them 22 words stay refused.
+        with self.assertRaisesRegex(RuntimeError, "fire pulse 22 words is 7.70 us at the stock clock, over the 2.9 us "
+                                                  "limit"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PULSE=22)
+        self.with_debug(pd, board)
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_SPIT fires 7.70 us pulses under the debug limits"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PULSE=22, CONFIRM=0)
+        board, replies, sent = self.spit(pd, board, SECONDS=1., PATTERN='all', PULSE=22)
+        # The spit's own pulse in ext_words; the configured 6 words are never touched.
+        self.assertEqual(sent, [('run', 1000, 0, 22, 1000, 0, 0, 0)])
+        self.assertFalse([s for s in board.sent if isinstance(s, str) and "PULSE=" in s])
+        self.assertIn("with its own 22-word pulses of 7.70 us", replies[0])
+        self.assertIn("spit test with 22-word pulses done (faults=0)", replies[-1])
+        self.assertEqual((board.pulse, board.violations), (6, []))
+        # The stock pattern at its 508 us (1.5 % duty) keeps its template and the configured pulse too.
+        _, _, sent = self.spit(pd, board, SECONDS=2., PATTERN='stock', PULSE=20)
+        self.assertEqual(sent, [('run', 3937, 3, 20, 508, 0, 0, 0)])
+        self.assertEqual(board.pulse, 6)
+        # Within the debug limits only, and pulses within the live limit stay the configured way.
+        with self.assertRaisesRegex(RuntimeError, "PULSE=23: 23 words \\(8.05 us at the stock clock\\) is over the "
+                                                  "debug limits' 8.00 us"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PULSE=23)
+        _, _, sent = self.spit(pd, board, SECONDS=1., PATTERN='all', PULSE=7)
+        self.assertEqual(sent, [('spit', 1000, 0)])
+        self.assertEqual(board.pulse, 6)  # put back after the spit
+
+    def test_debug_limits_raise_the_warm_up(self):
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_debug(pd, board, on=False)
+        with self.assertRaisesRegex(RuntimeError, "WARM_PULSE=20 is 7.00 us at the stock clock; a warm-up pulse is at "
+                                                  "most 2.90 us; longer ones need the debug limits"):
+            self.spit(pd, board, command='cmd_POLYDYE_WARM', SECONDS=2., WARM_PULSE=20)
+        self.with_debug(pd, board)
+        _, replies, sent = self.spit(pd, board, command='cmd_POLYDYE_WARM', SECONDS=2., WARM_PULSE=22)
+        # 7.70 us at 3 %: every 349 us (the column), not the 0.58 % limit's 1328 us.
+        self.assertEqual(sent, [('run', 0, 0, 0, 1000, 5731, 22, 349)])
+        with self.assertRaisesRegex(RuntimeError, "WARM_PULSE=23 is 8.05 us at the stock clock; a warm-up pulse is at "
+                                                  "most 8.00 us \\(debug limits\\)"):
+            self.spit(pd, board, command='cmd_POLYDYE_WARM', SECONDS=2., WARM_PULSE=23)
+
+    def test_status_shows_the_debug_limits(self):
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_debug(pd, board)
+        self.assertIs(pd._query_debug(), True)
+        board.debug = False  # the board turned them off (a reset, say)
+        self.assertIs(pd._query_debug(), False)
+        self.assertEqual(pd._limits_text(), "normal (debug=off)")
+        pd.debug_max_ns = None
+        self.assertEqual(pd._limits_text(), "normal (this board firmware has no debug limits)")
 
     def test_fire_test_error_turns_off_and_restores(self):
         pd, board = self.make(fail_on="POLYDYE_PASS")
@@ -2303,6 +2459,23 @@ class BuildConfig(unittest.TestCase):
         pd, _ = self.build(dict(STOCK_ONLY, POLYDYE_REVIVE_MAX_NS=5000, POLYDYE_REVIVE_MAX_DUTY_PPM=5800,
                                 POLYDYE_REVIVE_MAX_MS=3000))
         self.assertEqual((pd.revive_max_ns, pd.revive_duty_ppm, pd.revive_max_s), (5000, 5800, 3.))
+
+    def test_the_debug_limits_go_off_on_every_connect(self):
+        pd, sent = self.build(STOCK_ONLY)
+        self.assertEqual((pd.set_debug_cmd, pd.debug_max_ns, self.status(pd)['debug_max']), (None, None, None))
+        board = dict(STOCK_ONLY, POLYDYE_DEBUG_MAX_NS=8000, POLYDYE_DEBUG_MAX_DUTY_PPM=30000,
+                     POLYDYE_DEBUG_MAX_MS=10000, POLYDYE_DEBUG_MAX_WORDS=26)
+        pd.debug_limits = True  # on before a Klipper restart: the board keeps them until told
+        pd, sent = self.build(board)
+        self.assertEqual(sent, ["polydye_set_debug oid=0 limits=0", "polydye_set_clock oid=0 stock=1"])
+        self.assertEqual((pd.debug_max_ns, pd.debug_duty_ppm, pd.debug_max_s, pd.debug_max_words, pd.debug_limits),
+                         (8000, 30000, 10., 26, False))
+        st = self.status(pd)
+        self.assertEqual((st['debug_limits'], st['debug_max']),
+                         (False, {'us': 8., 'duty_pct': 3., 'seconds': 10., 'words': 26}))
+        # They need polydye_spit_run, like the revive.
+        pd, sent = self.build(board, missing=("polydye_spit_run",))
+        self.assertEqual((sent, pd.set_debug_cmd), (["polydye_set_clock oid=0 stock=1"], None))
 
     def test_board_firmware_that_leaves_usb_on_reset_is_flagged(self):
         pd, _ = self.build(STOCK_ONLY)

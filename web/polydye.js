@@ -107,6 +107,7 @@ function statusPill() {
   if (state.klippy !== 'ready') return [`Klipper ${state.klippy}`, 'bad'];
   if (!state.board) return [state.fw.boardOnUsb ? 'PolyDye not enabled' : 'PolyDye board not plugged in', 'warn'];
   if (pd.passes === undefined) return ['PolyDye connecting', 'warn'];
+  if (pd.debug_limits) return [pd.live ? 'LIVE ink, DEBUG limits' : 'DEBUG firing limits', 'bad'];
   if (pd.live) return ['LIVE ink', 'bad'];
   if (pd.running) return ['printing a pass (dry run)', 'ok'];
   if (pd.boost) return ['PolyDye on, dry run', 'ok'];
@@ -221,6 +222,7 @@ function render() {
   }
   text('s-clock', clock);
   text('s-head', known ? headText(pd) : '–');
+  text('s-limits', known ? limitsText(pd) : '–', known && pd.debug_limits ? 'live' : '');
   renderNudges(pd);
   // Idle-only controls also wait for a firmware update: the dry run uses the same data port. Off stays available.
   // needs-not-running ones (the head clean) also work while a print is paused, never mid-layer.
@@ -234,6 +236,16 @@ function render() {
   renderFirmware(printing);
   renderDiagnostics(pd, printing);
   setConn();
+}
+
+// The firing limits in force: normal, or the debug override (POLYDYE_DEBUG LIMITS=override; can burn out heaters).
+function limitsText(pd) {
+  const max = pd.debug_max;
+  if (!max) return 'normal (no debug override in this board firmware)';
+  if (!pd.debug_limits) return 'normal (debug=off)';
+  return `DEBUG OVERRIDE (debug=on): spits, revives and warm-ups up to ${max.us.toFixed(1)} µs, `
+    + `${max.duty_pct.toFixed(0)} % heater duty, revives ${max.seconds} s. Can burn out heaters; `
+    + 'off with POLYDYE_DEBUG LIMITS=normal or a Klipper restart';
 }
 
 // The head's warmth as the automatic warm-up sees it: when it last fired or a prewarm burst warmed it, and whether

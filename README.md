@@ -831,6 +831,41 @@ POLYDYE_REVIVE PULSE_US=4.2 CONFIRM=1
 POLYDYE_REVIVE PULSE_US=4.8 CONFIRM=1
 ```
 
+### Debug limits (override)
+
+**Can burn out the cartridge's heaters.** When even the revive's 4.90 µs ejects nothing, `POLYDYE_DEBUG
+LIMITS=override CONFIRM=1` lifts the firing limits for `POLYDYE_REVIVE`, `POLYDYE_SPIT` and `POLYDYE_WARM`, up to hard
+ceilings the board enforces whatever the add-on asks for:
+
+- pulses up to 8.0 µs, in whole bus words at the board's clock: 22 words (7.70 µs) at the stock clock, 26 (7.80 µs) at
+  3.333 MHz (`vendor115`, `nov23`), the longest the waveform template holds. `PULSE_US` goes to the nearest word, so
+  `PULSE_US=8.0` is refused (8.05 µs at stock, 8.10 µs at 3.333 MHz) with the longest that fits;
+- a heater duty (pulse / column period) up to 3 % (the normal limit is 0.58 %); the column's own time on the bus usually
+  sets a longer period (349 µs for 22 words at the stock clock);
+- revives up to `SECONDS=10` (normally 3).
+
+`POLYDYE_SPIT PULSE=` past the live limit becomes that spit's own pulse, like a revive's: the configured pulse stays as
+it is. `POLYDYE_WARM WARM_PULSE=` (and `WARM_PULSE` on the others) goes up to 22 words, worked out at the stock clock.
+Passes, ink jobs, prewarm bursts and the configured pulse (`POLYDYE_CARTRIDGE PULSE`) keep the normal limits, debug or
+not.
+
+It needs the bundled board firmware (`POLYDYE_DEBUG_MAX_NS`), no print, no ink job loaded and nothing queued; live ink
+goes off first. It lasts until `POLYDYE_DEBUG LIMITS=normal`, a Klipper restart (the add-on turns it off on every
+connect), `FIRMWARE_RESTART`, a board reset or power cycle, or any shutdown: the board keeps it in RAM only.
+`POLYDYE_DEBUG` alone, `POLYDYE_STATUS` (`debug=on`) and the PolyDye page (Firing limits, and the header) show it.
+
+A ramp on paper at the stock profile, each revive at its own spot (move the paper, not the printer) and each followed
+by a stock check spit at another:
+
+```
+POLYDYE_DEBUG LIMITS=override CONFIRM=1
+POLYDYE_REVIVE PULSE_US=5.25 CONFIRM=1    ; 15 words, 5.25 us, 3 s at 1 kHz, one heater per fire pulse
+POLYDYE_SPIT SECONDS=1 CONFIRM=1          ; stock check
+POLYDYE_REVIVE PULSE_US=5.6 CONFIRM=1     ; then 5.95, 6.3, 6.65, 7.0, 7.35 and 7.7 (22 words), each with its check
+POLYDYE_REVIVE PULSE_US=7.7 SECONDS=10 CONFIRM=1
+POLYDYE_DEBUG LIMITS=normal
+```
+
 ### Repeating the 2026-11-23/24 runs
 
 The most ink so far came on 2026-11-23/24 (the checklist's "B2" spot and "46 s hot run"): all-nozzle warm-ups with
