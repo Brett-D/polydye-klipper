@@ -2129,6 +2129,12 @@ class PolyDye:
                     % (fire_gap_us(self.fire_gap_max),))
             else:
                 self.mcu.add_config_cmd("polydye_set_fire_gap oid=%d words=%d" % (self.oid, words), is_init=True)
+        # A bus profile other than stock needs board firmware with it (and so with the cartridge commands too).
+        clock = BUS_PROFILES[self.bus_profile]
+        if clock != 'stock' and not self.vendor_clock:
+            raise self.printer.config_error(
+                "[polydye] bus_profile: %s needs newer PolyDye board firmware. Update it from the PolyDye page (Board "
+                "firmware: Update to bundled firmware), or remove bus_profile from polydye.cfg." % (self.bus_profile,))
         # Board firmware before the cartridge commands still works, just without a template or pulse choice.
         if self.mcu.try_lookup_command("polydye_query_cartridge oid=%c") is None:
             for option, value in (('cartridge_template', self.cartridge_template), ('pulse_words', self.pulse_words)):
@@ -2151,11 +2157,6 @@ class PolyDye:
         if self.cartridge_template is not None:
             self.mcu.add_config_cmd("polydye_set_template oid=%d template=%d"
                                     % (self.oid, BOARD_TEMPLATES.index(self.cartridge_template)), is_init=True)
-        clock = BUS_PROFILES[self.bus_profile]
-        if clock != 'stock' and not self.vendor_clock:
-            raise self.printer.config_error(
-                "[polydye] bus_profile: %s needs newer PolyDye board firmware. Update it from the PolyDye page (Board "
-                "firmware: Update to bundled firmware), or remove bus_profile from polydye.cfg." % (self.bus_profile,))
         for cmd in init_pulse_clock(self.oid, self.pulse_words, self.set_clock_cmd is not None, stock_only, clock):
             self.mcu.add_config_cmd(cmd, is_init=True)
 

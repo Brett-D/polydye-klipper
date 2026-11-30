@@ -2217,10 +2217,12 @@ class BuildConfig(unittest.TestCase):
         self.assertEqual(sent, ["polydye_set_pulse oid=0 words=7", "polydye_set_clock oid=0 stock=3"])
         pd, sent = self.build(vendor)
         self.assertEqual((sent, pd.vendor_clock), (["polydye_set_clock oid=0 stock=1"], True))
-        # Older board firmware runs only the stock profile.
+        # Older board firmware runs only the stock profile, also firmware from before the cartridge commands.
         pd, error = self.build(STOCK_ONLY, bus_profile='vendor115')
         self.assertIn("bus_profile: vendor115 needs newer PolyDye board firmware. Update it from the PolyDye page "
                       "(Board firmware: Update to bundled firmware), or remove bus_profile from polydye.cfg", error)
+        pd, error = self.build({}, bus_profile='vendor115', missing=("polydye_query_cartridge", "polydye_query_clock"))
+        self.assertIn("bus_profile: vendor115 needs newer PolyDye board firmware", error)
         self.assertEqual(polydye.bus_profile_name(" Stock "), 'stock2025feb')
         with self.assertRaisesRegex(ValueError, "fast is not a bus profile: use stock2025feb or vendor115"):
             polydye.bus_profile_name("fast")
