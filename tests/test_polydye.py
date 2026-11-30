@@ -38,6 +38,7 @@ def bare_polydye():
     pd.debug_max_ns = pd.debug_duty_ppm = pd.debug_max_s = pd.debug_max_words = None
     pd.set_debug_cmd = pd.query_debug_cmd = None
     pd.debug_limits = False
+    pd.spit_debug_cmd = pd.packet_idle_min = None
     return pd
 
 
@@ -901,6 +902,54 @@ class TestCleanup(unittest.TestCase):
                                                   "most 8.00 us \\(debug limits\\)"):
             self.spit(pd, board, command='cmd_POLYDYE_WARM', SECONDS=2., WARM_PULSE=23)
 
+    def test_debug_spit_splits_the_pulse_and_shortens_the_column(self):
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_debug(pd, board)
+        pd.spit_debug_cmd, pd.packet_idle_min = object(), 1
+        # A split pulse on a revive: 0.7 us on, 1.4 us off, then 3.6 us (2, 4 and 10 words at the stock clock), in
+        # polydye_spit_debug with the normal 8 idle words; the configured pulse stays as it is.
+        _, replies, sent = self.revive(pd, board, PRE_US=0.7, GAP_US=1.4)
+        self.assertEqual(sent[-1], ('debug', 3000, polydye.RANDOM_PATTERN, 10, 2, 4, 8, 1000, 0, 0, 0))
+        self.assertIn("split pulse 2 words on (0.70 us), 4 off (1.40 us), then 10 on (3.50 us): 4.20 us of heater "
+                      "on-time a fire", replies[1])
+        self.assertEqual((board.pulse, board.violations), (6, []))
+        # A shorter period than the normal column (168 us for 6 words at nov23's 3.333 MHz): fewer idle words a
+        # packet, 3 for 150 us; the column needs 138 us or more even with 1.
+        board.clock = 'nov23'
+        _, replies, sent = self.spit(pd, board, SECONDS=1., PATTERN='all', PERIOD_US=150)
+        self.assertEqual(sent, [('debug', 6667, 0, 6, 0, 0, 3, 150, 0, 0, 0)])
+        self.assertIn("3 idle words a packet (column 127 us on the bus) every 150 us (6.7 kHz), heater duty 1.20 %",
+                      replies[1])
+        with self.assertRaisesRegex(RuntimeError, "PERIOD_US=130 is too short for a pulse of 6 words: the column takes "
+                                                  "118 us on the bus with 1 idle word a packet, so the period must be "
+                                                  "at least 138 us$"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PERIOD_US=130)
+        # A period the normal column fits stays polydye_spit_run.
+        _, _, sent = self.spit(pd, board, SECONDS=1., PATTERN='all', PERIOD_US=168)
+        self.assertEqual(sent[-1][0], 'run')
+        # The split pulse's shape.
+        for params, error in ((dict(PRE_US=0.6), "PRE_US and GAP_US go together"),
+                              (dict(PRE_US=4.0, GAP_US=1.), "PRE_US=4 \\(13 words\\) is longer than the 12-word main "
+                                                            "pulse"),
+                              (dict(PULSE_US=6.0, PRE_US=1.5, GAP_US=1.5), "the pre-pulse, gap and main pulse take 30 "
+                                                                           "words; the template holds 26"),
+                              (dict(PRE_US=0.1, GAP_US=1.), "PRE_US=0.1 is less than one bus word \\(0.30 us at "
+                                                            "3.333 MHz\\)")):
+            with self.assertRaisesRegex(RuntimeError, error):
+                self.revive(pd, board, **params)
+        # Only under the debug limits, and only on board firmware with the debug spit.
+        pd.debug_limits = board.debug = False
+        with self.assertRaisesRegex(RuntimeError, "PRE_US and GAP_US \\(a split pulse\\) needs the debug limits "
+                                                  "\\(POLYDYE_DEBUG LIMITS=override CONFIRM=1\\)"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PRE_US=0.6, GAP_US=0.6)
+        with self.assertRaisesRegex(RuntimeError, "the period must be at least 168 us; shorter periods \\(fewer idle "
+                                                  "words a packet\\) need the debug limits"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PERIOD_US=150)
+        pd.spit_debug_cmd = None
+        with self.assertRaisesRegex(RuntimeError, "PRE_US and GAP_US \\(a split pulse\\) needs newer PolyDye board "
+                                                  "firmware"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PRE_US=0.6, GAP_US=0.6)
+
     def test_status_shows_the_debug_limits(self):
         pd, board = self.make(fail_on="NOTHING")
         self.with_debug(pd, board)
@@ -1111,6 +1160,8 @@ class TestCleanup(unittest.TestCase):
         sent = []
         pd.spit_cmd = types.SimpleNamespace(send=lambda args: sent.append(('spit',) + tuple(args[1:])))
         pd.spit_run_cmd = types.SimpleNamespace(send=lambda args: sent.append(('run',) + tuple(args[1:])))
+        if pd.spit_debug_cmd is not None:
+            pd.spit_debug_cmd = types.SimpleNamespace(send=lambda args: sent.append(('debug',) + tuple(args[1:])))
         if has_random:
             pd.spit_random_cmd = types.SimpleNamespace(send=lambda args: sent.append(('random',) + tuple(args[1:])))
         gcmd = self.gcmd(**dict(dict(CONFIRM=1), **params))

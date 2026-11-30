@@ -866,6 +866,30 @@ POLYDYE_REVIVE PULSE_US=7.7 SECONDS=10 CONFIRM=1
 POLYDYE_DEBUG LIMITS=normal
 ```
 
+#### Split pulses and faster columns
+
+With the debug limits on, board firmware with `POLYDYE_PACKET_IDLE_MIN` has two firing modes no other spit uses
+(`POLYDYE_REVIVE` and `POLYDYE_SPIT`):
+
+- **A split pulse** (an HP-style precursor): `PRE_US` on, `GAP_US` off, then the main pulse (`PULSE_US`, `PULSE` or the
+  configured one), on the same address and data in every fire slot. Each goes to the nearest bus word at the board's
+  clock (0.35 µs at stock, 0.30 µs at 3.333 MHz), at least one; the pre-pulse no longer than the main pulse; the three
+  at most 26 words (the template); the heater on-time (pre + main) at most 8.0 µs.
+- **Faster columns**: a `PERIOD_US` shorter than the column normally takes shortens the column instead: the 8 idle
+  words after each of its 14 packets go down to as few as 1, the most that still fit. 6 words at 3.333 MHz (`nov23`)
+  normally need 168 µs; with 1 idle word 138 µs. A shorter period is refused with the shortest that fits. The column,
+  not the 3 % heater duty, is what limits it. A spit test is still at most 10000 columns (1.45 s at 145 µs).
+
+Both say how they fire ("PolyDye DEBUG firing: ...": on-time, idle words, the column's time on the bus, the rate and
+the heater duty). Passes, jobs and every other spit keep the normal column and one pulse.
+
+```
+POLYDYE_DEBUG LIMITS=override CONFIRM=1
+POLYDYE_REVIVE PULSE_US=3.6 PRE_US=0.6 GAP_US=1.2 CONFIRM=1   ; 0.6 on, 1.2 off, 3.6 on (nov23: 2, 4, 12 words)
+POLYDYE_SPIT PATTERN=all PERIOD_US=145 SECONDS=1 CONFIRM=1     ; nov23, 6 words: 2 idle words a packet, 6.9 kHz
+POLYDYE_DEBUG LIMITS=normal
+```
+
 ### Repeating the 2026-11-23/24 runs
 
 The most ink so far came on 2026-11-23/24 (the checklist's "B2" spot and "46 s hot run"): all-nozzle warm-ups with

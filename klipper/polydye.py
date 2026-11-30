@@ -506,6 +506,22 @@ def min_spit_period_us(words, gap=0):
     return column_us(words, gap) + PERIOD_MARGIN_US
 
 
+def column_us_at(words, hz, gap=0, pre=0, split=0, idle=IDLE_WORDS):
+    """column_us() at the board's bus clock `hz` (printcart_column_us_idle()), for a debug spit's column too: a split
+    pulse (`pre` words on, `split` off, then the `words`-word main pulse) and `idle` idle words after each packet."""
+    length = TEMPLATE_WORDS + 2 * max(0, pre + split + words - BASE_PULSE_WORDS) + gap
+    hz = int(hz)
+    return (PACKETS * (length + idle) * 1000000 + hz - 1) // hz
+
+
+def fast_idle_words(period_us, words, hz, gap, pre, split, idle_min):
+    """The most idle words a packet (IDLE_WORDS down to `idle_min`) with which the column fits `period_us`, or None."""
+    for idle in range(IDLE_WORDS, idle_min - 1, -1):
+        if column_us_at(words, hz, gap, pre, split, idle) + PERIOD_MARGIN_US <= period_us:
+            return idle
+    return None
+
+
 def fire_gap_words(us):
     """A fire gap in us as whole bus words at the stock clock (0.35 us each), to the nearest."""
     return int(math.floor(us * BUS_HZ / 1e6 + 0.5))
@@ -2031,6 +2047,9 @@ class PolyDye:
         self.debug_max_ns = self.debug_duty_ppm = self.debug_max_s = self.debug_max_words = None
         self.set_debug_cmd = self.query_debug_cmd = None
         self.debug_limits = False
+        # The debug spit (polydye_spit_debug: split pulses and shorter columns), on board firmware with it, and its
+        # fewest idle words a packet (POLYDYE_PACKET_IDLE_MIN).
+        self.spit_debug_cmd = self.packet_idle_min = None
         self.set_clock_cmd = self.query_clock_cmd = None
         self.bus_clocks = ('stock',)  # the bus profiles' clocks the board offers (CLOCK_CONSTANTS)
         self.set_fire_gap_cmd = self.query_fire_gap_cmd = None  # board firmware with the fire gap
@@ -2193,6 +2212,12 @@ class PolyDye:
             self.query_debug_cmd = self.mcu.lookup_query_command("polydye_query_debug oid=%c", DEBUG, oid=self.oid,
                                                                  cq=cq)
             self.mcu.add_config_cmd("polydye_set_debug oid=%d limits=0" % (self.oid,), is_init=True)
+            # Split pulses and shorter columns came after (POLYDYE_PACKET_IDLE_MIN), only under the debug limits.
+            fmt = ("polydye_spit_debug oid=%c columns=%hu pattern=%c main_words=%c pre_words=%c split_gap=%c "
+                   "packet_idle=%c period_us=%hu warm_columns=%hu warm_words=%c warm_period_us=%hu")
+            if 'POLYDYE_PACKET_IDLE_MIN' in constants and self.mcu.try_lookup_command(fmt) is not None:
+                self.spit_debug_cmd = self.mcu.lookup_command(fmt, cq=cq)
+                self.packet_idle_min = int(constants['POLYDYE_PACKET_IDLE_MIN'])
         # A bus profile other than stock needs board firmware with it (and so with the cartridge commands too).
         clock = BUS_PROFILES[self.bus_profile]
         if clock not in self.bus_clocks:
@@ -4470,7 +4495,9 @@ class PolyDye:
                              "at 1 kHz) for SECONDS (max 10), or every PERIOD_US, into a paper towel held under the "
                              "cartridge, optionally with TEMPLATE and PULSE (past the live limit only with "
                              "POLYDYE_DEBUG LIMITS=override: then the spit's own pulse) and a head warm-up of WARM "
-                             "seconds (max 30) first, in the same run; needs CONFIRM=1")
+                             "seconds (max 30) first, in the same run. With the debug limits also a split pulse "
+                             "(PRE_US on, GAP_US off, then the pulse) and PERIOD_US shorter than the normal column "
+                             "(fewer idle words a packet); needs CONFIRM=1")
 
     def cmd_POLYDYE_SPIT(self, gcmd):
         self._spit(gcmd, "POLYDYE_SPIT", warm_only=False)
@@ -4498,7 +4525,9 @@ class PolyDye:
                                "fire pulse (PER_PULSE=1, COLORS, FIRST, LAST, DENSITY, REPEAT), here or AT=sponge, "
                                "optionally after a WARM s warm-up; the configured pulse stays as it is, and passes "
                                "never use these pulses. With POLYDYE_DEBUG LIMITS=override: PULSE_US up to 8.0, "
-                               "SECONDS up to 10, 3 % heater duty. Not during a print; needs CONFIRM=1")
+                               "SECONDS up to 10, 3 % heater duty, a split pulse (PRE_US on, GAP_US off, then "
+                               "PULSE_US) and PERIOD_US shorter than the normal column. Not during a print; needs "
+                               "CONFIRM=1")
 
     def cmd_POLYDYE_REVIVE(self, gcmd):
         self._spit(gcmd, "POLYDYE_REVIVE", warm_only=False, revive=True)
@@ -4564,9 +4593,22 @@ class PolyDye:
         if not self.debug_limits:
             return "normal (debug=off)"
         return ("DEBUG OVERRIDE (debug=on): POLYDYE_REVIVE, POLYDYE_SPIT and POLYDYE_WARM may fire pulses of up to "
-                "%.1f us (%d words at most) at up to %.0f %% heater duty, revives up to %g s; passes and jobs keep the "
-                "normal limits. This can burn out heaters"
-                % (self.debug_max_ns / 1000., self.debug_max_words, self.debug_duty_ppm / 1e4, self.debug_max_s))
+                "%.1f us (%d words at most) at up to %.0f %% heater duty, revives up to %g s%s; passes and jobs keep "
+                "the normal limits. This can burn out heaters"
+                % (self.debug_max_ns / 1000., self.debug_max_words, self.debug_duty_ppm / 1e4, self.debug_max_s,
+                   "" if getattr(self, 'spit_debug_cmd', None) is None else
+                   ", and POLYDYE_REVIVE and POLYDYE_SPIT split pulses (PRE_US, GAP_US) and faster columns (PERIOD_US "
+                   "down to %d idle word%s a packet)"
+                   % (self.packet_idle_min, "" if self.packet_idle_min == 1 else "s")))
+
+    def _check_debug_spit(self, gcmd, cmd, what):
+        """Refuses `what` (a debug spit's firing mode) without board firmware that has it or with the debug limits
+        off."""
+        if getattr(self, 'spit_debug_cmd', None) is None:
+            raise gcmd.error("%s: %s needs newer PolyDye board firmware; update it from the PolyDye page (Board "
+                             "firmware: Update to bundled firmware)" % (cmd, what))
+        if not self.debug_limits:
+            raise gcmd.error("%s: %s needs the debug limits (%s)" % (cmd, what, DEBUG_HINT))
 
     def _own_pulse_limits(self):
         """(longest pulse in ns, heater duty in ppm, longest spit in s) for a spit's own pulse (a revive's, or a spit's
@@ -4644,6 +4686,13 @@ class PolyDye:
                 seconds = gcmd.get_float('SECONDS', 2., above=0., maxval=SPIT_MAX_S)
             warm = gcmd.get_float('WARM', 0., minval=0., maxval=WARM_MAX_S)
             period = gcmd.get_int('PERIOD_US', None, minval=1, maxval=65535)
+        # A split pulse (debug limits only): PRE_US on, GAP_US off, then the main pulse, in every fire slot.
+        pre_us = None if warm_only else gcmd.get_float('PRE_US', None, above=0.)
+        split_us = None if warm_only else gcmd.get_float('GAP_US', None, above=0.)
+        if (pre_us is None) != (split_us is None):
+            raise gcmd.error("%s: PRE_US and GAP_US go together: a pre-pulse, a gap, then the main pulse" % (cmd,))
+        if pre_us is not None:
+            self._check_debug_spit(gcmd, cmd, "PRE_US and GAP_US (a split pulse)")
         if warm > self.warm_max_s + 1e-9:
             if self.warm_duty_ppm is None:
                 raise gcmd.error("%s: a %g s warm-up needs newer PolyDye board firmware, which warms up for up to %g "
@@ -4736,14 +4785,56 @@ class PolyDye:
             raise gcmd.error("%s: wait for queued passes to finish" % (cmd,))
         self._check_current_pulse(gcmd, cmd, st)
         before = (st['cartridge_template'], st['pulse_words'])
-        # The columns have to fit their period: a longer pulse makes a longer column.
+        # The columns have to fit their period: a longer pulse makes a longer column (at the board's bus clock).
         fire_words = own_words or (pulse if pulse is not None else before[1])
         gap = st.get('fire_gap_words') or 0
-        if period is not None and period < min_spit_period_us(fire_words, gap):
-            raise gcmd.error("%s: PERIOD_US=%d is too short for a pulse of %d words%s: the column takes %d us on the "
-                             "bus, so the period must be at least %d us"
-                             % (cmd, period, fire_words, " and a %.2f us fire gap" % (fire_gap_us(gap),) if gap else "",
-                                column_us(fire_words, gap), min_spit_period_us(fire_words, gap)))
+        board_hz = st.get('bus_hz') or BUS_HZ
+        pre_words = split_words = 0
+        if pre_us is not None:
+            pre_words, split_words = pulse_words(pre_us, board_hz), pulse_words(split_us, board_hz)
+            for option, us, words in (("PRE_US", pre_us, pre_words), ("GAP_US", split_us, split_words)):
+                if words < 1:
+                    raise gcmd.error("%s: %s=%g is less than one bus word (%.2f us at %s)"
+                                     % (cmd, option, us, pulse_us(1, board_hz), clock_text(board_hz)))
+            if pre_words > fire_words:
+                raise gcmd.error("%s: PRE_US=%g (%d words) is longer than the %d-word main pulse"
+                                 % (cmd, pre_us, pre_words, fire_words))
+            if pre_words + split_words + fire_words > self.debug_max_words:
+                raise gcmd.error("%s: the pre-pulse, gap and main pulse take %d words; the template holds %d"
+                                 % (cmd, pre_words + split_words + fire_words, self.debug_max_words))
+        idle = IDLE_WORDS
+        need = column_us_at(fire_words, board_hz, gap, pre_words, split_words) + PERIOD_MARGIN_US
+        if period is not None and period < need:
+            fast = getattr(self, 'spit_debug_cmd', None) is not None and self.debug_limits
+            idle = fast and fast_idle_words(period, fire_words, board_hz, gap, pre_words, split_words,
+                                            self.packet_idle_min)
+            if not idle:
+                fewest = self.packet_idle_min if fast else IDLE_WORDS
+                raise gcmd.error(
+                    "%s: PERIOD_US=%d is too short for a pulse of %d words%s%s: the column takes %d us on the bus%s, "
+                    "so the period must be at least %d us%s"
+                    % (cmd, period, fire_words, " and a %.2f us fire gap" % (fire_gap_us(gap),) if gap else "",
+                       " split %d+%d" % (pre_words, split_words) if pre_words else "",
+                       column_us_at(fire_words, board_hz, gap, pre_words, split_words, fewest),
+                       " with %d idle word%s a packet" % (fewest, "" if fewest == 1 else "s") if fast else "",
+                       column_us_at(fire_words, board_hz, gap, pre_words, split_words, fewest) + PERIOD_MARGIN_US,
+                       "" if fast or getattr(self, 'spit_debug_cmd', None) is None else
+                       "; shorter periods (fewer idle words a packet) need the debug limits (%s)" % (DEBUG_HINT,)))
+        debug_spit = bool(pre_words) or idle != IDLE_WORDS
+        if debug_spit:
+            # The board holds the heater on-time (pre-pulse and main pulse) to the debug limits' pulse and duty, and
+            # the spit to their length.
+            on_ns = pulse_ns(pre_words + fire_words, board_hz)
+            if on_ns > self.debug_max_ns:
+                raise gcmd.error("%s: %.2f us of heater on-time a fire (%d words) is over the debug limits' %.2f us"
+                                 % (cmd, pulse_us(pre_words + fire_words, board_hz), pre_words + fire_words,
+                                    self.debug_max_ns / 1000.))
+            duty_min = -(-on_ns * 1000 // self.debug_duty_ppm)
+            if column_period < duty_min:
+                raise gcmd.error("%s: PERIOD_US=%d is too short for %.2f us of heater on-time a fire: the debug "
+                                 "limits' heater duty is at most %.2f %%, so its period must be at least %d us"
+                                 % (cmd, column_period, on_ns / 1000., self.debug_duty_ppm / 1e4, duty_min))
+            columns = max(1, min(columns, int(round(self.debug_max_s * 1e6)) // column_period))
         warm_columns = 0
         if warm:
             warm_words, warm_period, warm_columns = self._warm_plan(gcmd, cmd, warm, warm_words, warm_period,
@@ -4789,9 +4880,24 @@ class PolyDye:
             if random is not None:
                 self.spit_random_cmd.send([self.oid, random['density'], random['repeat'], random['colors'],
                                            random['first'], random['last'], random['per_pulse']])
+            if debug_spit:
+                on_us = pulse_us(pre_words + fire_words, board_hz)
+                col_us = column_us_at(fire_words, board_hz, gap, pre_words, split_words, idle)
+                gcmd.respond_info(
+                    "PolyDye DEBUG firing: %s; %d idle word%s a packet (column %d us on the bus) every %d us (%.1f "
+                    "kHz), heater duty %.2f %%"
+                    % ("split pulse %d words on (%.2f us), %d off (%.2f us), then %d on (%.2f us): %.2f us of heater "
+                       "on-time a fire (%.0f %% energy)"
+                       % (pre_words, pulse_us(pre_words, board_hz), split_words, pulse_us(split_words, board_hz),
+                          fire_words, pulse_us(fire_words, board_hz), on_us, pulse_energy_pct(on_us))
+                       if pre_words else "one %d-word pulse (%.2f us)" % (fire_words, on_us),
+                       idle, "" if idle == 1 else "s", col_us, column_period, 1e3 / column_period,
+                       100. * on_us / column_period))
+                self.spit_debug_cmd.send([self.oid, columns, pattern_no, fire_words, pre_words, split_words, idle,
+                                          column_period, warm_columns, warm_words or 0, warm_period or 0])
             # The board starts it no sooner than 0.1 s after the boost came on. polydye_spit_run's ext_words is 0 but
             # for a revive or a spit with its own debug pulse: that spit's own pulse.
-            if period is not None or warm or random is not None or own_words:
+            elif period is not None or warm or random is not None or own_words:
                 self.spit_run_cmd.send([self.oid, columns, pattern_no, own_words, column_period, warm_columns,
                                         warm_words or 0, warm_period or 0])
             else:
