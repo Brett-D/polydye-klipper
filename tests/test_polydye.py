@@ -700,6 +700,13 @@ class TestCleanup(unittest.TestCase):
         self.assertEqual(board.sent[-1], ('back', (1., 2., 3.)))
         self.assertLess(board.sent.index(('mode', 1, 1)), board.sent.index(('mode', 0, 0), 2))
         self.assertTrue(replies[0].startswith("PolyDye head revive over the wipe sponge (X=230.0): 3000 columns"))
+        # If the board can't be seen idle afterwards (a status query timed out, say), the cartridge stays over the
+        # sponge and the revive fails rather than report success with the G-code position somewhere else.
+        pd._back_from_warm_spot = lambda gcmd, back: board.sent.append(('stay', back)) and False
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_REVIVE: the board may still be firing after the head "
+                                                  "revive, so the cartridge stays over the sponge"):
+            self.revive(pd, board, AT='sponge')
+        self.assertEqual(board.sent[-1], ('stay', (1., 2., 3.)))
 
     def test_fire_test_error_turns_off_and_restores(self):
         pd, board = self.make(fail_on="POLYDYE_PASS")

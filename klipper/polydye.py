@@ -4618,8 +4618,10 @@ class PolyDye:
         finally:
             self.testing = False
             self._restore_after_test(before)
-            if back is not None:
-                self._back_from_warm_spot(gcmd, back)
+            returned = back is None or self._back_from_warm_spot(gcmd, back)
+        if not returned:
+            raise gcmd.error("%s: the board may still be firing after the %s, so the cartridge stays over the sponge"
+                             % (cmd, what))
         st = self._fresh_status()
         run = self._last_run()
         if run is not None:
