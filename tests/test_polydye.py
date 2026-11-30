@@ -33,7 +33,7 @@ def bare_polydye():
     pd.clean_seconds = polydye.CLEAN_S
     pd.set_fire_gap_cmd = pd.query_fire_gap_cmd = pd.fire_gap_max = pd.restore_pending = None
     pd.last_status, pd.last_heat = {}, None
-    pd.bus_profile, pd.vendor_clock = 'stock2025feb', False
+    pd.bus_profile, pd.bus_clocks = 'stock2025feb', ('stock',)
     pd.revive_max_ns = pd.revive_duty_ppm = pd.revive_max_s = None
     return pd
 
@@ -310,13 +310,13 @@ class Stripes(unittest.TestCase):
         # A :stock clock from before the stock-only cleanup is taken and dropped.
         self.assertEqual(polydye.parse_stripes(" Black_A:8 , color_b_late:7:STOCK"),
                          [('black_a', 8), ('color_b_late', 7)])
+        # The test templates are known; whether the board has them is checked when the test runs.
+        self.assertEqual(polydye.parse_stripes("deskjet:6,color_a:7"), [('deskjet', 6), ('color_a', 7)])
         for bad, message in (("", "no stripes"), ("color_c:6", "color_c is not a cartridge template"),
                              ("color_b_late", "each stripe is TEMPLATE:PULSE"), ("color_b_late:x", "whole number"),
                              ("color_b_late:5", "less than Sprite_tm's 1.8 us"), ("color_b_late:9", "2.9 us limit"),
                              ("color_b_late:6:fast", "CLOCK=fast is not a bus clock"),
                              ("color_b_late:6:stock:x", "each stripe is TEMPLATE:PULSE"),
-                             ("color_b:6", "color_b:6: TEMPLATE=color_b was removed \\(stock baseline\\)"),
-                             ("deskjet:6", "TEMPLATE=deskjet was removed"),
                              ("color_b_late:8:ours", "CLOCK=ours was removed")):
             with self.assertRaisesRegex(ValueError, message):
                 polydye.parse_stripes(bad)
@@ -369,11 +369,12 @@ class FakeBoard:
         self.violations = []  # pulses the board would have refused, and fire gaps set with live ink on
 
     def check(self):
-        if polydye.pulse_limit_error(self.pulse):
+        # The board holds the pulse to the limit at its bus clock at every step.
+        if polydye.pulse_limit_error(self.pulse, polydye.CLOCK_HZ[self.clock]):
             self.violations.append(self.pulse)
 
     def status(self):
-        hz = polydye.BUS_HZ if self.clock == 'stock' else 3333333.
+        hz = polydye.CLOCK_HZ[self.clock]
         st = {'boost': self.boost, 'live': self.live, 'running': False, 'queued': 0, 'faults': 0,
               'cartridge_template': self.template, 'pulse_words': self.pulse,
               'pulse_us': round(polydye.pulse_us(self.pulse, hz), 2), 'bus_clock': self.clock, 'bus_hz': hz,
@@ -581,7 +582,8 @@ class TestCleanup(unittest.TestCase):
                 board.violations.append(('clock', args[1]))
             board.clock = polydye.CLOCK_NAMES[args[1]]
             board.sent.append(('clock', args[1]))
-        pd.vendor_clock = True
+            board.check()
+        pd.bus_clocks = ('stock', 'vendor115', 'nov23')
         pd.set_clock_cmd = types.SimpleNamespace(send=send)
 
     def test_cartridge_sets_the_bus_profile(self):
@@ -602,9 +604,9 @@ class TestCleanup(unittest.TestCase):
         self.assertEqual((board.clock, board.sent[-1], board.violations), ('stock', ('clock', 1), []))
         # Refused with nothing sent: not a profile, live ink on, board firmware without vendor115.
         for setup, profile, error in (
-                (None, 'fast', "PROFILE=fast is not a bus profile: use stock2025feb or vendor115"),
+                (None, 'fast', "PROFILE=fast is not a bus profile: use stock2025feb, vendor115 or nov23"),
                 (lambda pd, board: setattr(board, 'live', True), 'vendor115', "turn PolyDye off .* the bus profile"),
-                (lambda pd, board: setattr(pd, 'vendor_clock', False), 'vendor115',
+                (lambda pd, board: setattr(pd, 'bus_clocks', ('stock',)), 'vendor115',
                  "PROFILE=vendor115 needs newer PolyDye board firmware")):
             pd, board = self.make(fail_on="NOTHING")
             self.with_vendor(pd, board)
@@ -616,6 +618,51 @@ class TestCleanup(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "CLOCK=vendor115: it's a bus profile, set with POLYDYE_CARTRIDGE "
                                                   "PROFILE=vendor115"):
             pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(CLOCK='vendor115'))
+
+    def test_the_2026_11_23_recipe_runs_at_nov23_with_deskjet(self):
+        # The test templates (board firmware with POLYDYE_TEMPLATES) and the nov23 profile: 9 words are 2.70 us at
+        # 3.333 MHz, within the limit there, so the clock goes first and then the 9-word pulse.
+        pd, board = self.make(fail_on="NOTHING")
+        self.with_vendor(pd, board)
+        pd.templates = polydye.TEMPLATES + polydye.TEST_TEMPLATES
+        replies = []
+        gcmd = self.gcmd(PROFILE='nov23', TEMPLATE='deskjet', PULSE=9)
+        gcmd.respond_info = replies.append
+        pd.cmd_POLYDYE_CARTRIDGE(gcmd)
+        self.assertEqual(board.sent, [('clock', 4), 'tpl', 'pulse'])
+        self.assertEqual((board.clock, board.template, board.pulse, board.violations), ('nov23', 'deskjet', 9, []))
+        self.assertIn("cartridge template deskjet, fire pulse 9 words = 2.70 us", replies[-1])
+        # All nozzles, 2.7 us, every 508 us for 5 s, keeping the 9 words; a 10-word pulse is over the limit there.
+        _, _, sent = self.spit(pd, board, SECONDS=5., PATTERN='all', PERIOD_US=508)
+        self.assertEqual(sent, [('run', 9843, 0, 0, 508, 0, 0, 0)])
+        self.assertEqual((board.template, board.pulse, board.violations), ('deskjet', 9, []))
+        with self.assertRaisesRegex(RuntimeError, "fire pulse 10 words is 3.00 us at 3.333 MHz, over the 2.9 us limit; "
+                                                  "use 6-9 words \\(1.80-2.70 us\\)"):
+            self.spit(pd, board, SECONDS=1., PATTERN='all', PULSE=10)
+        # The revive keeps the deskjet template if given it: 3.6 us is 12 words there.
+        self.with_revive(pd)
+        _, _, sent = self.revive(pd, board, TEMPLATE='deskjet', FIRST=0, LAST=111)
+        self.assertEqual(sent, [('random', 255, 1, 7, 0, 111, 1), ('run', 3000, polydye.RANDOM_PATTERN, 12, 1000, 0, 0,
+                                                                     0)])
+        self.assertEqual((board.template, board.pulse), ('deskjet', 9))
+        # Back to stock: 9 words would be 3.15 us there, so it needs a shorter pulse, which goes first.
+        sent = len(board.sent)
+        with self.assertRaisesRegex(RuntimeError, "fire pulse 9 words is 3.15 us at the stock clock, over the 2.9 us "
+                                                  "limit"):
+            pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(PROFILE='stock2025feb'))
+        self.assertEqual(len(board.sent), sent)
+        pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(PROFILE='stock2025feb', TEMPLATE='color_b_late', PULSE=6))
+        self.assertEqual(board.sent[sent:], ['tpl', 'pulse', ('clock', 1)])
+        self.assertEqual((board.clock, board.template, board.pulse, board.violations), ('stock', 'color_b_late', 6, []))
+        # At the stock clock 9 words stay refused.
+        with self.assertRaisesRegex(RuntimeError, "fire pulse 9 words is 3.15 us at the stock clock"):
+            pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(PULSE=9))
+
+    def test_pulse_limits_follow_the_clock(self):
+        self.assertEqual((polydye.pulse_min_words(), polydye.pulse_max_words()), (polydye.PULSE_MIN, polydye.PULSE_MAX))
+        self.assertEqual((polydye.pulse_min_words(polydye.OURS_HZ), polydye.pulse_max_words(polydye.OURS_HZ)), (6, 9))
+        self.assertIn("less than Sprite_tm's 1.8 us", polydye.pulse_range_error(5, polydye.OURS_HZ))
+        self.assertIsNone(polydye.pulse_range_error(9, polydye.OURS_HZ))
 
     @staticmethod
     def with_revive(pd):
@@ -820,10 +867,10 @@ class TestCleanup(unittest.TestCase):
                 (lambda: pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(PULSE=7, CLOCK='ours')),
                  "^POLYDYE_CARTRIDGE: CLOCK=ours was removed"),
                 (lambda: pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(TEMPLATE='DeskJet')),
-                 "^POLYDYE_CARTRIDGE: TEMPLATE=deskjet was removed \\(stock baseline\\): use color_b_late, black_a or "
-                 "black_b$"),
+                 "^POLYDYE_CARTRIDGE: TEMPLATE=deskjet needs newer PolyDye board firmware; update it from the PolyDye "
+                 "page \\(Board firmware: Update to bundled firmware\\)$"),
                 (lambda: pd.cmd_POLYDYE_SPIT(self.gcmd(SECONDS=1., TEMPLATE='color_a', PATTERN='all', CONFIRM=1)),
-                 "^POLYDYE_SPIT: TEMPLATE=color_a was removed"),
+                 "^POLYDYE_SPIT: TEMPLATE=color_a needs newer PolyDye board firmware"),
                 (lambda: pd.cmd_POLYDYE_SPIT(self.gcmd(SECONDS=1., PATTERN='sparse', CONFIRM=1)),
                  "^POLYDYE_SPIT: PATTERN=sparse was removed: use stock \\(its knobs, e.g. PER_PULSE=1 for one heater "
                  "per fire pulse\\) or all$"),
@@ -832,7 +879,7 @@ class TestCleanup(unittest.TestCase):
                 (lambda: pd.cmd_POLYDYE_FIRE_TEST(self.gcmd(STRIPES="color_b_late:6:half", **self.FIRE)),
                  "^POLYDYE_FIRE_TEST: STRIPES: color_b_late:6:half: CLOCK=half was removed"),
                 (lambda: pd.cmd_POLYDYE_FIRE_TEST(self.gcmd(STRIPES="color_b:6", **self.FIRE)),
-                 "^POLYDYE_FIRE_TEST: STRIPES: color_b:6: TEMPLATE=color_b was removed"),
+                 "^POLYDYE_FIRE_TEST: TEMPLATE=color_b needs newer PolyDye board firmware"),
                 (lambda: pd.cmd_POLYDYE_CLOCK_TEST(self.gcmd(COUNT=5)),
                  "^POLYDYE_CLOCK_TEST was removed: the bus runs only at the stock clock \\(2.857 MHz\\)")):
             with self.assertRaisesRegex(RuntimeError, message):
@@ -2223,7 +2270,7 @@ class BuildConfig(unittest.TestCase):
         pd, sent = self.build(vendor, 7, bus_profile='vendor115')
         self.assertEqual(sent, ["polydye_set_pulse oid=0 words=7", "polydye_set_clock oid=0 stock=3"])
         pd, sent = self.build(vendor)
-        self.assertEqual((sent, pd.vendor_clock), (["polydye_set_clock oid=0 stock=1"], True))
+        self.assertEqual((sent, pd.bus_clocks), (["polydye_set_clock oid=0 stock=1"], ('stock', 'vendor115')))
         # Older board firmware runs only the stock profile, also firmware from before the cartridge commands.
         pd, error = self.build(STOCK_ONLY, bus_profile='vendor115')
         self.assertIn("bus_profile: vendor115 needs newer PolyDye board firmware. Update it from the PolyDye page "
@@ -2231,8 +2278,24 @@ class BuildConfig(unittest.TestCase):
         pd, error = self.build({}, bus_profile='vendor115', missing=("polydye_query_cartridge", "polydye_query_clock"))
         self.assertIn("bus_profile: vendor115 needs newer PolyDye board firmware", error)
         self.assertEqual(polydye.bus_profile_name(" Stock "), 'stock2025feb')
-        with self.assertRaisesRegex(ValueError, "fast is not a bus profile: use stock2025feb or vendor115"):
+        with self.assertRaisesRegex(ValueError, "fast is not a bus profile: use stock2025feb, vendor115 or nov23"):
             polydye.bus_profile_name("fast")
+
+    def test_test_templates_and_nov23_follow_the_board(self):
+        board = dict(STOCK_ONLY, POLYDYE_CLOCK_VENDOR115=3, POLYDYE_CLOCK_NOV23=4, POLYDYE_TEMPLATES=6)
+        pd, sent = self.build(board, 9, 'deskjet', bus_profile='nov23')
+        self.assertEqual(pd.templates, ('color_b_late', 'black_a', 'black_b', 'color_a', 'color_b', 'deskjet'))
+        self.assertEqual(pd.bus_clocks, ('stock', 'vendor115', 'nov23'))
+        # The board starts at the stock clock, where 9 words are over the limit: the profile's clock goes first.
+        self.assertEqual(sent, ["polydye_set_template oid=0 template=5", "polydye_set_clock oid=0 stock=4",
+                                "polydye_set_pulse oid=0 words=9"])
+        # Board firmware without them (927e353): stock templates only, and no nov23.
+        pd, _ = self.build(dict(STOCK_ONLY, POLYDYE_CLOCK_VENDOR115=3))
+        self.assertEqual((pd.templates, pd.bus_clocks), (polydye.TEMPLATES, ('stock', 'vendor115')))
+        pd, error = self.build(dict(STOCK_ONLY, POLYDYE_CLOCK_VENDOR115=3), None, 'deskjet')
+        self.assertIn("cartridge_template: deskjet needs newer PolyDye board firmware", error)
+        pd, error = self.build(dict(STOCK_ONLY, POLYDYE_CLOCK_VENDOR115=3), bus_profile='nov23')
+        self.assertIn("bus_profile: nov23 needs newer PolyDye board firmware", error)
 
     def test_the_head_revive_follows_the_board(self):
         pd, _ = self.build(STOCK_ONLY)
@@ -2306,12 +2369,18 @@ class ConfigOptions(unittest.TestCase):
         self.assertEqual(self.load(bus_clock='ours'), "[polydye] bus_clock: ours was removed: the board runs only the "
                                                       "stock clock (2.857 MHz); remove bus_clock from polydye.cfg")
         self.assertIn("bus_clock: half was removed", self.load(bus_clock='Half'))
-        self.assertEqual(self.load(cartridge_template='DeskJet'), "[polydye] cartridge_template: deskjet was removed "
-                                                                  "(stock baseline): use color_b_late, black_a or "
-                                                                  "black_b")
+        self.assertEqual(self.load(cartridge_template='DeskJ'), "[polydye] cartridge_template: deskj is not a "
+                                                                "cartridge template: use color_b_late, black_a or "
+                                                                "black_b (or a test template: color_a, color_b, "
+                                                                "deskjet)")
+        self.assertEqual(self.load(cartridge_template='DeskJet').cartridge_template, 'deskjet')
         self.assertEqual(self.load(pulse_words='9'), "[polydye] pulse_words: fire pulse 9 words is 3.15 us at the "
                                                      "stock clock, over the 2.9 us limit; use 6-8 words (2.10-2.80 us)")
         self.assertIn("less than Sprite_tm's 1.8 us", self.load(pulse_words='4'))
+        # At a 3.333 MHz bus profile 9 words are 2.70 us, within the limit; 10 aren't.
+        self.assertEqual(self.load(bus_profile='nov23', pulse_words='9').pulse_words, 9)
+        self.assertIn("fire pulse 10 words is 3.00 us at 3.333 MHz",
+                      self.load(bus_profile='vendor115', pulse_words='10'))
         # bus_clock: stock is still taken, as a no-op.
         pd = self.load(bus_clock='Stock', cartridge_template='black_b', pulse_words='8')
         self.assertEqual((pd.cartridge_template, pd.pulse_words), ('black_b', 8))

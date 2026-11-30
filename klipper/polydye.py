@@ -26,11 +26,12 @@ CARTRIDGE = "polydye_cartridge oid=%c template=%c pulse=%c"
 LEVEL = "polydye_level oid=%c line=%c state=%c remaining=%hu"
 # Cartridge waveform templates in polydye_set_template numbering: Sprite_tm's four, then PolyDye's color_b_late (color_b
 # with the stock PolyDye firmware's timing, the board's default) and deskjet. The add-on offers TEMPLATES; board
-# firmware has color_b_late from polydye_set_clock on. The stock-only cleanup removed the others (REMOVED_TEMPLATES),
-# but older board firmware may still report one.
+# firmware has color_b_late from polydye_set_clock on. The stock-only cleanup removed the others; they are back as
+# opt-in test templates (TEST_TEMPLATES: Sprite_tm's color_a and color_b, PolyDye's deskjet, an HP DeskJet 2130's
+# timing) on board firmware with POLYDYE_TEMPLATES, for repeating the 2026-11-23/24 runs that got ink.
 BOARD_TEMPLATES = ('color_a', 'color_b', 'black_a', 'black_b', 'color_b_late', 'deskjet')
 TEMPLATES = ('color_b_late', 'black_a', 'black_b')
-REMOVED_TEMPLATES = ('color_a', 'color_b', 'deskjet')
+TEST_TEMPLATES = ('color_a', 'color_b', 'deskjet')
 STOCK_TEMPLATE = 'color_b_late'
 CLOCK = "polydye_clock oid=%c stock=%c nominal_hz=%u measured_hz=%u"
 # Prewarm bursts (POLYDYE_PREWARM, board firmware with POLYDYE_PREWARM_WORDS) and the last one's state.
@@ -50,19 +51,24 @@ RUN = ("polydye_run oid=%c fault_static_string_id=%hu columns=%u warm_left=%u un
 # firmware from before the stock-only cleanup also had ours and half, and firmware without polydye_set_clock runs ours
 # (OURS_HZ).
 BUS_HZ, OURS_HZ = 2857142., 3333333.
-CLOCK_NAMES = ('ours', 'stock', 'half', 'vendor115')
+CLOCK_NAMES = ('ours', 'stock', 'half', 'vendor115', 'nov23')
 # Bus profiles (polydye.cfg's bus_profile, POLYDYE_CARTRIDGE PROFILE) and the board clock each sets: stock2025feb, the
-# Feb-2025 stock firmware's (the default; "stock" is taken too), or vendor115, the vendor's published v1.15 source
-# (board firmware with POLYDYE_CLOCK_VENDOR115): the stock setup at 3.333 MHz (6 words = 1.80 us) with drive strength 0
-# on every cartridge line. The add-on's own pulse, column and warm-up figures are worked out at BUS_HZ, which is on the
-# safe side at the faster vendor115 clock (its pulses and columns are shorter); the board reports the real pulse.
-BUS_PROFILES = {'stock2025feb': 'stock', 'vendor115': 'vendor115'}
+# Feb-2025 stock firmware's (the default; "stock" is taken too); vendor115, the vendor's published v1.15 source (board
+# firmware with POLYDYE_CLOCK_VENDOR115): the stock setup at 3.333 MHz (6 words = 1.80 us) with drive strength 0 on
+# every cartridge line; or nov23 (board firmware with POLYDYE_CLOCK_NOV23), the bus of the 2026-11-23/24 runs that got
+# ink: 3.333 MHz with the stock drive strengths. Fire pulses are held to the limits at the board's clock (CLOCK_HZ);
+# the add-on's column and warm-up figures are worked out at BUS_HZ, which is on the safe side at the faster clock (its
+# columns are shorter).
+BUS_PROFILES = {'stock2025feb': 'stock', 'vendor115': 'vendor115', 'nov23': 'nov23'}
+CLOCK_HZ = {'stock': BUS_HZ, 'vendor115': OURS_HZ, 'nov23': OURS_HZ}
+CLOCK_CONSTANTS = {'vendor115': 'POLYDYE_CLOCK_VENDOR115', 'nov23': 'POLYDYE_CLOCK_NOV23'}
 # Longest fire pulse for live ink (the board's POLYDYE_PULSE_MAX_NS): 100 % of the heater energy of Sprite_tm's 1.8 us
 # at the cartridge's 16 V, at the 12.6 V the PolyDye high rail measures.
 PULSE_MAX_US = 2.9
 RAIL_V, REF_V, REF_US = 12.6, 16., 1.8
-# Fire pulses to ask for, in bus words: 6 (2.10 us: Sprite_tm's 1.8 us rounded up to whole words, the stock firmware's
-# pulse and the board's default) to 8 (2.80 us, the longest within PULSE_MAX_US).
+# Fire pulses to ask for, in bus words: at the stock clock 6 (2.10 us: Sprite_tm's 1.8 us rounded up to whole words,
+# the stock firmware's pulse and the board's default) to 8 (2.80 us, the longest within PULSE_MAX_US); at 3.333 MHz
+# (vendor115, nov23) 6 (1.80 us) to 9 (2.70 us): pulse_min_words(), pulse_max_words().
 PULSE_MIN, PULSE_MAX = 6, 8
 FLAG_BOOST, FLAG_LIVE, FLAG_RUNNING, FLAG_LEVEL = 1, 2, 4, 8
 # Signal check (polydye_set_level): the non-fire cartridge lines in bus-bit order, and their rail. The low-rail lines
@@ -329,11 +335,11 @@ def rail_text(line):
 
 
 def template_error(name):
-    """None for a template the add-on offers, or why `name` isn't one: removed in the stock-only cleanup, or unknown."""
-    if name in TEMPLATES:
+    """None for a template the add-on knows (TEMPLATES, or a test template the board may offer), or why not."""
+    if name in TEMPLATES or name in TEST_TEMPLATES:
         return None
-    return "%s %s: use color_b_late, black_a or black_b" % (
-        name, "was removed (stock baseline)" if name in REMOVED_TEMPLATES else "is not a cartridge template")
+    return "%s is not a cartridge template: use color_b_late, black_a or black_b (or a test template: %s)" % (
+        name, ", ".join(TEST_TEMPLATES))
 
 
 def clock_error(name):
@@ -341,8 +347,8 @@ def clock_error(name):
     refused."""
     if name == 'stock':
         return None
-    if name == 'vendor115':
-        return "CLOCK=vendor115: it's a bus profile, set with POLYDYE_CARTRIDGE PROFILE=vendor115 or bus_profile"
+    if name in CLOCK_CONSTANTS:
+        return "CLOCK=%s: it's a bus profile, set with POLYDYE_CARTRIDGE PROFILE=%s or bus_profile" % (name, name)
     return "CLOCK=%s %s: the bus runs only at the stock clock (2.857 MHz)" % (
         name, "was removed" if name in CLOCK_NAMES else "is not a bus clock")
 
@@ -352,7 +358,8 @@ def bus_profile_name(text):
     name = text.strip().lower()
     name = 'stock2025feb' if name == 'stock' else name
     if name not in BUS_PROFILES:
-        raise ValueError("%s is not a bus profile: use %s" % (text, " or ".join(BUS_PROFILES)))
+        names = list(BUS_PROFILES)
+        raise ValueError("%s is not a bus profile: use %s or %s" % (text, ", ".join(names[:-1]), names[-1]))
     return name
 
 
@@ -567,25 +574,48 @@ def run_text(run):
                                                                                    run['fill_max_us'])
 
 
-def pulse_range_text():
-    """The pulses to ask for, for messages."""
-    return "use %d-%d words (%.2f-%.2f us)" % (PULSE_MIN, PULSE_MAX, pulse_us(PULSE_MIN), pulse_us(PULSE_MAX))
+def clock_text(hz):
+    """A bus clock for messages: "the stock clock", or its rate."""
+    return "the stock clock" if hz == BUS_HZ else "%.3f MHz" % (hz / 1e6,)
 
 
-def pulse_limit_error(words):
-    """None, or why `words` is longer than the live-ink limit."""
-    if words <= PULSE_MAX:
+def pulse_min_words(hz=BUS_HZ):
+    """The shortest pulse to ask for at a bus clock, in words: at least Sprite_tm's 1.8 us."""
+    words = 1
+    while pulse_ns(words, hz) < REF_US * 1000:
+        words += 1
+    return words
+
+
+def pulse_max_words(hz=BUS_HZ):
+    """The longest pulse for live ink at a bus clock, in words: at most PULSE_MAX_US (the board's rule, in ns)."""
+    words = 1
+    while pulse_ns(words + 1, hz) <= PULSE_MAX_US * 1000:
+        words += 1
+    return words
+
+
+def pulse_range_text(hz=BUS_HZ):
+    """The pulses to ask for at a bus clock, for messages."""
+    lo, hi = pulse_min_words(hz), pulse_max_words(hz)
+    return "use %d-%d words (%.2f-%.2f us)" % (lo, hi, pulse_us(lo, hz), pulse_us(hi, hz))
+
+
+def pulse_limit_error(words, hz=BUS_HZ):
+    """None, or why `words` is longer than the live-ink limit at a bus clock."""
+    if words <= pulse_max_words(hz):
         return None
-    return ("fire pulse %d words is %.2f us at the stock clock, over the %.1f us limit; %s"
-            % (words, pulse_us(words), PULSE_MAX_US, pulse_range_text()))
+    return ("fire pulse %d words is %.2f us at %s, over the %.1f us limit; %s"
+            % (words, pulse_us(words, hz), clock_text(hz), PULSE_MAX_US, pulse_range_text(hz)))
 
 
-def pulse_range_error(words):
-    """None, or why `words` isn't a pulse to ask for: over the live-ink limit, or under Sprite_tm's 1.8 us."""
-    if words < PULSE_MIN:
-        return ("fire pulse %d words is %.2f us at the stock clock, less than Sprite_tm's %.1f us; %s"
-                % (words, pulse_us(words), REF_US, pulse_range_text()))
-    return pulse_limit_error(words)
+def pulse_range_error(words, hz=BUS_HZ):
+    """None, or why `words` isn't a pulse to ask for at a bus clock: over the live-ink limit, or under Sprite_tm's
+    1.8 us."""
+    if words < pulse_min_words(hz):
+        return ("fire pulse %d words is %.2f us at %s, less than Sprite_tm's %.1f us; %s"
+                % (words, pulse_us(words, hz), clock_text(hz), REF_US, pulse_range_text(hz)))
+    return pulse_limit_error(words, hz)
 
 
 def parse_colors(text):
@@ -728,18 +758,19 @@ def init_pulse_clock(oid, pulse_words, has_clock, stock_only, clock='stock'):
     the pulse would be over the limit. So it goes to ours first, the fastest clock, where any pulse within the limit at
     some clock is within it too; then a pulse within the limit at the stock clock, 6 words unless polydye.cfg sets one
     (9 words left from ours would be 3.15 us there, and 6-8 words set at half would be 3.6-4.8 us); then the stock
-    clock. Firmware without polydye_set_clock gets just the pulse, if set. Every pulse the add-on sets (6-8 words) is
-    within the limit at vendor115 too.
+    clock. Firmware without polydye_set_clock gets just the pulse, if set. A pulse over the limit at the stock clock
+    (allowed at a faster profile's) goes after the profile's clock.
     """
     legacy = has_clock and not stock_only
     if pulse_words is None and legacy:
         pulse_words = PULSE_MIN
     cmds = ["polydye_set_clock oid=%d stock=%d" % (oid, CLOCK_NAMES.index('ours'))] if legacy else []
-    if pulse_words is not None:
-        cmds.append("polydye_set_pulse oid=%d words=%d" % (oid, pulse_words))
-    if has_clock:
-        cmds.append("polydye_set_clock oid=%d stock=%d" % (oid, CLOCK_NAMES.index(clock)))
-    return cmds
+    pulse_cmd = [] if pulse_words is None else ["polydye_set_pulse oid=%d words=%d" % (oid, pulse_words)]
+    clock_cmd = ["polydye_set_clock oid=%d stock=%d" % (oid, CLOCK_NAMES.index(clock))] if has_clock else []
+    # The board starts at the stock clock: a pulse over the limit there (9 words for nov23) goes after its clock.
+    if pulse_words is not None and pulse_limit_error(pulse_words):
+        return cmds + clock_cmd + pulse_cmd
+    return cmds + pulse_cmd + clock_cmd
 
 
 def nudge_offsets(offset_x, offset_y, trim, dx, dy, dtrim):
@@ -1872,12 +1903,11 @@ class PolyDye:
             self.cartridge_template = self.cartridge_template.strip().lower()
             if template_error(self.cartridge_template):
                 raise config.error("[polydye] cartridge_template: %s" % (template_error(self.cartridge_template),))
-        # F3/F5 fire pulse in bus words (0.35 us each), PULSE_MIN-PULSE_MAX; unset leaves the board's own (6 = 2.10 us,
-        # the stock firmware's). Longer pulses put more energy into each drop, e.g. when the boost rails are below the
+        # F3/F5 fire pulse in bus words (0.35 us each at the stock clock, 0.30 at 3.333 MHz), PULSE_MIN-PULSE_MAX at the
+        # stock clock (checked below at the bus profile's); unset leaves the board's own (6 = 2.10 us, the stock
+        # firmware's). Longer pulses put more energy into each drop, e.g. when the boost rails are below the
         # cartridge's nominal voltage.
         self.pulse_words = config.getint('pulse_words', None)
-        if self.pulse_words is not None and pulse_range_error(self.pulse_words):
-            raise config.error("[polydye] pulse_words: %s" % (pulse_range_error(self.pulse_words),))
         # The bus clock choice was removed in the stock-only cleanup: stock is still taken, as a no-op.
         bus_clock = config.get('bus_clock', None)
         if bus_clock is not None:
@@ -1887,11 +1917,15 @@ class PolyDye:
                                    "remove bus_clock from polydye.cfg"
                                    % (bus_clock, "was removed" if bus_clock in CLOCK_NAMES else "is not a bus clock"))
             logging.info("polydye: bus_clock: stock is the only bus clock now; it can go from polydye.cfg")
-        # The bus profile (BUS_PROFILES), sent on every connect: stock2025feb by default, or vendor115.
+        # The bus profile (BUS_PROFILES), sent on every connect: stock2025feb by default, or vendor115 or nov23.
         try:
             self.bus_profile = bus_profile_name(config.get('bus_profile', 'stock2025feb'))
         except ValueError as e:
             raise config.error("[polydye] bus_profile: %s" % (e,))
+        # pulse_words is held to the limits at the profile's clock (9 words, 2.70 us, at 3.333 MHz).
+        hz = CLOCK_HZ[BUS_PROFILES[self.bus_profile]]
+        if self.pulse_words is not None and pulse_range_error(self.pulse_words, hz):
+            raise config.error("[polydye] pulse_words: %s" % (pulse_range_error(self.pulse_words, hz),))
         # Bus columns per inch along the pass and the pass speed: by default the stock firmware's cadence, 3,333 bus
         # columns per 100 mm (each 423 dpi image column twice) at 59.5 mm/s, a column every 504 us (stock: ~508 us).
         # Automatic head warm-up before a live pass when the head is cold (head_cold()); warm_seconds: 0 turns it off.
@@ -1983,7 +2017,7 @@ class PolyDye:
         # The board's head revive limits (POLYDYE_REVIVE_MAX_NS, _DUTY_PPM, _MS, as ns, ppm and s); None: no revive.
         self.revive_max_ns = self.revive_duty_ppm = self.revive_max_s = None
         self.set_clock_cmd = self.query_clock_cmd = None
-        self.vendor_clock = False  # board firmware with the vendor115 bus profile (POLYDYE_CLOCK_VENDOR115)
+        self.bus_clocks = ('stock',)  # the bus profiles' clocks the board offers (CLOCK_CONSTANTS)
         self.set_fire_gap_cmd = self.query_fire_gap_cmd = None  # board firmware with the fire gap
         self.fire_gap_max = None  # its longest, in bus words (POLYDYE_FIRE_GAP_MAX)
         self.bus_hz_check = None  # (% fast, % slow) the board refuses to fire at; None: it doesn't check the clock
@@ -2102,7 +2136,9 @@ class PolyDye:
         if self.mcu.try_lookup_command("polydye_query_clock oid=%c") is not None:
             self.set_clock_cmd = self.mcu.lookup_command("polydye_set_clock oid=%c stock=%c", cq=cq)
             # The vendor115 bus profile came with POLYDYE_CLOCK_VENDOR115 (polydye_set_clock's number for it).
-            self.vendor_clock = int(constants.get('POLYDYE_CLOCK_VENDOR115', -1)) == CLOCK_NAMES.index('vendor115')
+            # The vendor115 and nov23 bus profiles came with their constants (polydye_set_clock's number for each).
+            self.bus_clocks = ('stock',) + tuple(c for c, k in CLOCK_CONSTANTS.items()
+                                                 if int(constants.get(k, -1)) == CLOCK_NAMES.index(c))
             self.query_clock_cmd = self.mcu.lookup_query_command("polydye_query_clock oid=%c", CLOCK, oid=self.oid,
                                                                  cq=cq)
             # The board's bus clock check (refuses to fire at a wrong clock) came with these constants.
@@ -2131,7 +2167,7 @@ class PolyDye:
                 self.mcu.add_config_cmd("polydye_set_fire_gap oid=%d words=%d" % (self.oid, words), is_init=True)
         # A bus profile other than stock needs board firmware with it (and so with the cartridge commands too).
         clock = BUS_PROFILES[self.bus_profile]
-        if clock != 'stock' and not self.vendor_clock:
+        if clock not in self.bus_clocks:
             raise self.printer.config_error(
                 "[polydye] bus_profile: %s needs newer PolyDye board firmware. Update it from the PolyDye page (Board "
                 "firmware: Update to bundled firmware), or remove bus_profile from polydye.cfg." % (self.bus_profile,))
@@ -2148,6 +2184,9 @@ class PolyDye:
         self.query_cartridge_cmd = self.mcu.lookup_query_command("polydye_query_cartridge oid=%c", CARTRIDGE,
                                                                  oid=self.oid, cq=cq)
         self.templates = tuple(t for t in TEMPLATES if t != STOCK_TEMPLATE or self.set_clock_cmd is not None)
+        # The test templates came back with POLYDYE_TEMPLATES (polydye_set_template takes numbers 0..N-1).
+        offered = int(constants.get('POLYDYE_TEMPLATES', 0))
+        self.templates += tuple(t for t in TEST_TEMPLATES if BOARD_TEMPLATES.index(t) < offered)
         if self.cartridge_template is not None and self.cartridge_template not in self.templates:
             raise self.printer.config_error(
                 "[polydye] cartridge_template: %s needs newer PolyDye board firmware. Update it from the PolyDye page "
@@ -2932,7 +2971,7 @@ class PolyDye:
         a setting or test it allows could be over the limit at a slower clock and shut the board down. vendor115 is
         faster, so they're on the safe side there."""
         clock = st.get('bus_clock')
-        if clock not in (None, 'stock', 'vendor115'):
+        if clock is not None and clock not in CLOCK_HZ:
             raise gcmd.error("%s: the board runs the %s bus clock (set on its console?), but only the stock clock is "
                              "left: FIRMWARE_RESTART sets it back, and updating the board firmware from the PolyDye "
                              "page (Board firmware: Update to bundled firmware) removes the others" % (name, clock))
@@ -2941,9 +2980,11 @@ class PolyDye:
         """Refuses to go on from a board whose current pulse is over the limit (older firmware doesn't always stop
         that), so live ink never uses it and a test can't put it back afterwards, or from one on another clock."""
         self._check_board_clock(gcmd, name, st)
-        if st.get('pulse_words') is not None and pulse_limit_error(st['pulse_words']):
+        hz = st.get('bus_hz') or BUS_HZ
+        if st.get('pulse_words') is not None and pulse_limit_error(st['pulse_words'], hz):
             raise gcmd.error("%s: the board is set to an over-limit pulse: %s. Set a shorter one first, e.g. "
-                             "POLYDYE_CARTRIDGE PULSE=%d" % (name, pulse_limit_error(st['pulse_words']), PULSE_MAX))
+                             "POLYDYE_CARTRIDGE PULSE=%d" % (name, pulse_limit_error(st['pulse_words'], hz),
+                                                             pulse_max_words(hz)))
 
     def cmd_POLYDYE_ENABLE(self, gcmd):
         live = gcmd.get_int('LIVE', 1, minval=0, maxval=1)
@@ -4042,11 +4083,12 @@ class PolyDye:
             self.offset_x, self.offset_y, self.direction_trim, dx, dy, dtrim)
         self._respond_offsets(gcmd)
 
-    cmd_POLYDYE_CARTRIDGE_help = ("Set the cartridge waveform template (TEMPLATE=color_b_late|black_a|black_b), "
-                                  "fire pulse (PULSE=6..8 bus words, 2.10-2.80 us at the stock clock), fire gap "
+    cmd_POLYDYE_CARTRIDGE_help = ("Set the cartridge waveform template (TEMPLATE=color_b_late|black_a|black_b, or a "
+                                  "test template color_a|color_b|deskjet), fire pulse (PULSE=6..8 bus words, "
+                                  "2.10-2.80 us at the stock clock; 6..9, 1.80-2.70 us, at 3.333 MHz), fire gap "
                                   "(GAP=0..16.8 us: F5 that much later after F3; 0 is the stock timing) and bus "
-                                  "profile (PROFILE=stock2025feb|vendor115) until the next restart; live ink must be "
-                                  "off and the board idle")
+                                  "profile (PROFILE=stock2025feb|vendor115|nov23) until the next restart; live ink "
+                                  "must be off and the board idle")
 
     def cmd_POLYDYE_CARTRIDGE(self, gcmd):
         cmd = "POLYDYE_CARTRIDGE"
@@ -4057,9 +4099,7 @@ class PolyDye:
         if name is not None:
             name = name.lower()
             self._check_template(gcmd, cmd, name)
-        pulse = gcmd.get_int('PULSE', None)
-        if pulse is not None and pulse_range_error(pulse):
-            raise gcmd.error("%s: %s" % (cmd, pulse_range_error(pulse)))
+        pulse = gcmd.get_int('PULSE', None)  # held to the limits at the resulting bus clock, below
         gap = gcmd.get_float('GAP', None, minval=0.)
         if gap is not None:
             if self.set_fire_gap_cmd is None:
@@ -4076,7 +4116,7 @@ class PolyDye:
             except ValueError as e:
                 raise gcmd.error("%s: PROFILE=%s" % (cmd, e))
             clock = BUS_PROFILES[profile]
-            if self.set_clock_cmd is None or (clock != 'stock' and not self.vendor_clock):
+            if self.set_clock_cmd is None or clock not in self.bus_clocks:
                 raise gcmd.error("%s: PROFILE=%s needs newer PolyDye board firmware; update it from the PolyDye page "
                                  "(Board firmware: Update to bundled firmware)" % (cmd, profile))
         self._refuse_clock(gcmd, cmd)
@@ -4086,6 +4126,11 @@ class PolyDye:
             self._finish_restore(gcmd, cmd)  # then this change, not the other way round
             st = self._fresh_status()
             self._check_board_clock(gcmd, cmd, st)
+            # The pulse limits are the resulting clock's: 9 words (2.70 us) are fine at 3.333 MHz, 3.15 us at stock.
+            old_hz = st.get('bus_hz') or BUS_HZ
+            new_hz = CLOCK_HZ[clock] if clock is not None else old_hz
+            if pulse is not None and pulse_range_error(pulse, new_hz):
+                raise gcmd.error("%s: %s" % (cmd, pulse_range_error(pulse, new_hz)))
             change = (name is not None and name != st['cartridge_template']) or (
                 pulse is not None and pulse != st['pulse_words']) or (
                 gap is not None and gap != st.get('fire_gap_words')) or (
@@ -4099,24 +4144,32 @@ class PolyDye:
                                                  self.pass_speed)
             if fit:
                 raise gcmd.error("%s: %s" % (cmd, fit))
-            # Also when nothing changes: the result must be within the limit, not just different.
-            if pulse is None and pulse_limit_error(st['pulse_words']):
-                raise gcmd.error("%s: %s" % (cmd, pulse_limit_error(st['pulse_words'])))
+            # Also when nothing changes: the result must be within the limit, not just different (the board's pulse at
+            # a slower clock too: give a shorter PULSE with the PROFILE).
+            if pulse is None and pulse_limit_error(st['pulse_words'], new_hz):
+                raise gcmd.error("%s: %s" % (cmd, pulse_limit_error(st['pulse_words'], new_hz)))
             if change and ((st['boost'] and self.boost_idle_s is None) or st['live'] or st['running'] or st['queued']):
                 raise gcmd.error("%s: turn PolyDye off (POLYDYE_DISABLE) and let queued passes finish before changing "
                                  "the template, the pulse, the fire gap or the bus profile" % (cmd,))
+            # The board holds the pulse to the limit at its clock at every step: a pulse over it at the old clock (9
+            # words going to 3.333 MHz) goes after the new clock; otherwise the pulse goes first (6 words going back
+            # to stock from 9).
+            new_clock = clock is not None and clock != st.get('bus_clock')
+            clock_first = new_clock and pulse is not None and pulse_limit_error(pulse, old_hz)
+            if clock_first:
+                self.set_clock_cmd.send([self.oid, CLOCK_NAMES.index(clock)])
             self._send_cartridge(st, name, pulse, gap)
-            if clock is not None and clock != st.get('bus_clock'):
+            if new_clock and not clock_first:
                 self.set_clock_cmd.send([self.oid, CLOCK_NAMES.index(clock)])
         st = self._fresh_status()
         keep = ['cartridge_template', 'pulse_words'] + (['fire_gap_us'] if self.set_fire_gap_cmd else []) + (
-            ['bus_profile'] if self.vendor_clock else [])
+            ['bus_profile'] if len(self.bus_clocks) > 1 else [])
         gcmd.respond_info("PolyDye %s (set %s and %s in polydye.cfg to keep them after a restart)"
                           % (cartridge_text(st), ", ".join(keep[:-1]), keep[-1]))
 
     def _check_template(self, gcmd, cmd, template):
-        """Refuses a template the add-on doesn't offer (one removed in the stock-only cleanup, say) or the board
-        firmware doesn't have (color_b_late came with polydye_set_clock)."""
+        """Refuses a template the add-on doesn't know or the board firmware doesn't have (color_b_late came with
+        polydye_set_clock, the test templates came back with POLYDYE_TEMPLATES)."""
         if template_error(template):
             raise gcmd.error("%s: TEMPLATE=%s" % (cmd, template_error(template)))
         if template not in self.templates:
@@ -4504,8 +4557,10 @@ class PolyDye:
         name = gcmd.get('TEMPLATE', None)
         name = None if name is None else name.lower()
         pulse = None if warm_only or revive else gcmd.get_int('PULSE', None)
-        if pulse is not None and pulse_range_error(pulse):
-            raise gcmd.error("%s: %s" % (cmd, pulse_range_error(pulse)))
+        # At the board's bus clock: 9 words (2.70 us) are fine at 3.333 MHz (vendor115, nov23), 3.15 us at stock.
+        pulse_hz = (self._fresh_status().get('bus_hz') or BUS_HZ) if pulse is not None else BUS_HZ
+        if pulse is not None and pulse_range_error(pulse, pulse_hz):
+            raise gcmd.error("%s: %s" % (cmd, pulse_range_error(pulse, pulse_hz)))
         if pattern == 'stock':
             # The stock firmware's timing unless asked otherwise: color_b_late, 6 words (2.10 us). A revive keeps the
             # configured pulse: it fires its own.
