@@ -545,6 +545,7 @@ If anything would print a pass wrongly, Klipper stops with a readable reason, fo
 | `POLYDYE_SAVE` | Stores the offsets, direction trim, colour registration and nozzle skew in use in `polydye.cfg` (next to `printer.cfg`; the colour registration and skew once they aren't zero) |
 | `POLYDYE_TEST_PAGE [X=] [Y=] [Z=1] [WARM=6] [PRIME=0.3]` | **Live ink, on paper only** (`pass_axis: y`). The test page (see "Test page"), centred on `X`, `Y` (default: centred where the cartridge reaches), at `Z`, after a `WARM` s warm-up (default `prewarm_seconds`) and a `PRIME` s prime (default `prime_seconds`) over the wipe sponge; 0 leaves either out. Refused during a print, or if the colour registration would move its squares off nozzle positions 14–85, before anything moves. Needs `data_port`, the `POLYDYE_WIPE` macro and this add-on's bundled board firmware. Doesn't home (`PD_TEST_PAGE` does) |
 | `POLYDYE_FIRE_GAP_TEST [X=] [Y=] [Z=1] [WARM=6] [PRIME=0.3] [GAPS=7,15]` | **Live ink, on paper only** (`pass_axis: y`). Which fire gap the head needs (see "Fire gap"): rows of red, green and blue squares, front to back the stock timing, its control and one row per gap in `GAPS` (1–4 gaps of 0.35–16.8 µs), like the test page's start and layout. Afterwards, also after an error, the board's fire gap goes back to what it was. Same refusals and needs as `POLYDYE_TEST_PAGE`, and board firmware with the fire gap. Doesn't home (`PD_FIRE_GAP_TEST` does) |
+| `POLYDYE_CONTACT_CHECK [X=] [Y=] [Z=1] [WARM=6] [PRIME=0.3]` | **Live ink, on paper only** (`pass_axis: y`). The contact check (see "Contact check"): a printed map of which cartridge pad isn't contacting, a column per colour with a block per data bit, then its legend and how to read it. Like the test page's start, with the prime firing every nozzle (0–111); `Z` at most 5 mm. Same refusals and needs as `POLYDYE_TEST_PAGE`, and refused if the paper it needs (its ink with 5 mm to spare) would hang off the bed. Doesn't home (`PD_CONTACT_CHECK` does) |
 | `POLYDYE_ALIGN_PRINT [X=] [Y=] [Z=] [SPACING=8]` | **Live ink, on paper only.** The alignment page (see "Calibration prints"), its rows `SPACING` mm apart across the pass axis, the first at `X`, `Y` (default: centred where the cartridge reaches). Moves to `Z` first if given. Doesn't home (`PD_ALIGN_PRINT` does) |
 | `POLYDYE_ALIGN [CYAN=] [YELLOW=] [DIRECTION=] [CYAN_X=] [YELLOW_X=] [SAVE=1]` | The alignment page's readings, the block number where each row lines up (−16 to 16; e.g. −11.5 between two blocks): corrects the colour registration and `direction_trim` and stores them in `polydye.cfg` (`SAVE=0`: until the next restart only) |
 | `POLYDYE_OFFSET_PRINT [X=] [Y=] [LAYERS=5] [LAYER_HEIGHT=0.2] [GAP=1] [EXTRUDER_TEMP=] [BED_TEMP=] [FLOW=1] [IRON=1] [PLAQUE=1] [Z=]` | **PLA and live ink** (`pass_axis: y`). A PLA plaque with a cross-shaped groove in its top 3 layers, centred on `X`, `Y` (extrusion times `FLOW`, 0.5–1.5; its top ironed where the ink goes unless `IRON=0`), then labelled ink scales across the groove from `GAP` mm above the plaque; read them with `POLYDYE_OFFSET X_TICK= Y_TICK=` (see "Calibration prints"). Heats to `EXTRUDER_TEMP` and `BED_TEMP` if given, else needs the hotend's target set for PLA; the hotend and the part fan are off afterwards, also after an error. `PLAQUE=0` prints only the ink onto a plaque printed before, at `Z` (default: its top, `LAYERS` × `LAYER_HEIGHT`, plus `GAP`). Refused if the scales wouldn't stay 6.5 mm inside the plaque at the `dpi` and `nozzle_dpi` set. Doesn't home (`PD_OFFSET_PRINT` does) |
@@ -567,6 +568,7 @@ Macros (Mainsail's Macros panel, while the board is plugged in):
 | `PD_CLEAN [WARM=] [SECONDS=] [STROKES=]` | **Live ink** into the wipe sponge. Homes if needed, then cleans the head (`POLYDYE_CLEAN`); also during a print |
 | `PD_TEST_PAGE [X=] [Y=] [Z=1] [WARM=] [PRIME=]` | **Live ink, on paper only.** Refused during a print. Homes if needed, then prints the test page (`POLYDYE_TEST_PAGE`) at `Z` |
 | `PD_FIRE_GAP_TEST [X=] [Y=] [Z=1] [WARM=] [PRIME=] [GAPS=7,15]` | **Live ink, on paper only.** Refused during a print. Homes if needed, then prints the fire gap test (`POLYDYE_FIRE_GAP_TEST`) at `Z` |
+| `PD_CONTACT_CHECK [X=] [Y=] [Z=1] [WARM=] [PRIME=]` | **Live ink, on paper only.** Refused during a print, or with `Z` outside 0.2–5 mm. Homes if needed, then prints the contact check (`POLYDYE_CONTACT_CHECK`) at `Z` |
 | `PD_ALIGN_PRINT [X=] [Y=] [Z=1] [SPACING=8]` | **Live ink, on paper only.** Refused during a print. Homes if needed, then prints the alignment page (`POLYDYE_ALIGN_PRINT`) at `Z` |
 | `PD_OFFSET_PRINT [X=] [Y=] [LAYERS=] [LAYER_HEIGHT=] [GAP=] [EXTRUDER_TEMP=] [BED_TEMP=] [FLOW=] [IRON=]` | **PLA and live ink.** Refused during a print. Homes if needed, then runs `POLYDYE_OFFSET_PRINT` |
 | `PD_FIRE_TEST [X=70] [Y=60] [Z=0.5] [SPACING=18] [PATTERN=stock\|all] [STRIPES=…] [COLUMNS=] [DENSITY=] [REPEAT=] [COLORS=] [FIRST=] [LAST=] [PER_PULSE=] [WARM=] [WARM_PULSE=] [WARM_PERIOD_US=]` | **Live ink.** Refused during a print (also a paused one) before anything moves. Homes if needed, then runs `POLYDYE_FIRE_TEST` at `Z`; the knobs mean `PATTERN=stock` unless you give another |
@@ -969,6 +971,64 @@ for cyan, magenta and yellow, then the blue join:
 | Middle | A solid square of the colour (one ink: one pass) | Even and full. Streaks or a pale start: a cold or unprimed head, or weak nozzles |
 | Back | Red, green and blue squares (two inks: two passes over the same ground, one per fire line; one with a fire gap) | As solid as the single colours. A paler half (one side of the square) is one fire line not keeping up |
 
+### Contact check
+
+`PD_CONTACT_CHECK` (**live ink, on paper only**) prints a map of which cartridge pad isn't contacting. The board can't
+sense the contact. A cartridge that doesn't sit squarely on the interface board's pogo pins loses only the nozzles
+behind the pads it misses: on 2026-11-30 ink came and went with each reseat, only yellow and a few positions printing,
+until the interface board was tapped into line. Each pad serves a known set of nozzles, so the blocks that don't print
+name it.
+
+It starts like the test page: a `WARM` s warm-up and a `PRIME` s prime over the sponge, the prime firing every nozzle
+(0–111), then `Z` (1 mm, at most 5) and gentle moves. It prints with the board's cartridge settings (stock by
+default: `color_b_late`, 6 words = 2.1 µs, the stock bus clock), which the start message gives, and takes about 20 s.
+Its ink is about 38 × 54 mm, centred on `X`, `Y`; the command says where, and refuses paper that would hang off the bed.
+Tape paper over that with 5 mm to spare.
+
+Seen from the front, left to right, it prints 3 columns 14 mm apart: cyan (data pad D1), magenta (D2), yellow (D3).
+Each column, front to back, has:
+- a 2 mm rule of every nozzle;
+- 8 blocks, 4 mm long;
+- a 1 mm rule at the back.
+
+Block b fires nozzle positions 14b–14b+13 only, its data bit b: a 1.2 mm stripe, the b-th from the column's right
+edge, so the blocks step leftwards going back. Every packet of a column drives the address and fire lines the same
+way. What singles a nozzle out is its colour's data line and its bit, and each bit passes through its own lines:
+
+| Block | Positions | Strobe | Latched by (Sprite_tm's model) | Fire bank |
+|---|---|---|---|---|
+| 0 | 0–13 | S1 (pin 2) | DCLK pulse 1's fall | A: PWRA, F3 (pin 15, pogo P15) |
+| 1 | 14–27 | S1 (pin 2) | S1's fall | A |
+| 2 | 28–41 | S2 (pin 7) | DCLK pulse 2's fall | A |
+| 3 | 42–55 | S2 (pin 7) | S2's fall | A |
+| 4 | 56–69 | S3 (pin 10) | DCLK pulse 3's fall | B: PWRB, F5 (pin 6, pogo P4) |
+| 5 | 70–83 | S3 (pin 10) | S3's fall | B |
+| 6 | 84–97 | S4 (pin 1) | DCLK pulse 4's fall | B |
+| 7 | 98–111 | S4 (pin 1) | S4's fall | B |
+
+Every block also needs CSYNC (pin 5), DCLK (pin 11) and GND (pins 9 and 16, pogo P8, P9, P16). S5 (pin 4) comes right
+before every PWRB pulse. Pins are the breakout's; the other lines' pogo pins aren't mapped yet. The console gives this
+legend too, with each block's row in mm, and how to read it:
+
+| Missing (or clearly paler than the rest) | Points to |
+|---|---|
+| One colour's whole column, rules too | its data pad: D1 (pin 3) cyan, D2 (pin 14) magenta, D3 (pin 12) yellow |
+| Blocks 0–3 in every colour (and the rules' right halves) | bank A: PWRA (pin 15, pogo P15) |
+| Blocks 4–7 in every colour (the rules' left halves) | bank B: PWRB (pin 6, pogo P4), or S5 (pin 4) |
+| A pair in every colour: 0–1, 2–3, 4–5, 6–7 | S1, S2, S3, S4. In the latch model an open S line loses only its odd block (1, 3, 5, 7) |
+| Blocks 0, 2, 4 and 6 in every colour | DCLK (pin 11) |
+| Everything, rules included | CSYNC, DCLK or GND, the boost rails, or a cold or clogged head: `PD_CLEAN`, then run it again |
+| One block in one colour | those 14 nozzles of the cartridge, not a pad |
+| Blocks that change from run to run or with each reseat | a marginal contact on the line they point to: reseat the cartridge, tap the interface board into line, run it again |
+
+Positions 0–13 (block 0) and 86–111 (most of block 6, all of 7) lie outside the stock firmware's 14–85. If only block 0
+or 7 is missing, in every colour and every time, compare with another cartridge before blaming a pad. CSYNC, DCLK, S5
+and GND are shared by every nozzle, so no block isolates them. DCLK's signature (the even blocks) and S5's (like bank B)
+hold only if the cartridge latches as Sprite_tm describes.
+
+The rules fire alternate blocks' nozzles in turns, and the blocks one nozzle a packet. No fire pulse has more than 2
+heaters, so no line's cap thins one half of the map.
+
 ### Fire gap
 
 A packet fires its F3 and F5 pulses from the one 12.6 V rail, and with the stock timing F5 starts only 0.7 µs after F3
@@ -1163,6 +1223,12 @@ The CRC is zlib's CRC-32 over type, seq, length and payload. Every request gets 
 | `0x25` REBOOT | none | `{}`, then the board unplugs from USB and restarts |
 
 The firmware requests are refused while Klipper is using the board.
+
+A command's request that gets no reply, a reply cut short or corrupt, or the board's word that the frame reached it
+damaged (CRC mismatch, bad frame, short PUT) is sent again, up to 3 tries in all, 1 s apart; each try is logged.
+`POLYDYE_UPLOAD_TEST_PASS` got "no reply" three times running on 2026-11-30, with the board up and on USB. Every
+request is safe to repeat (a PUT replaces the same pass). Each try has a new `seq`, so a late reply to the try before is
+skipped. A refusal (a full store, a bad pass) isn't tried again. Ink jobs' uploads keep their own retries.
 
 Job files (`.pdj`, version 0): `b"PDJ0"`, a u32 pass count, then for each pass a u32 length and a PUT payload.
 
