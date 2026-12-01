@@ -1372,10 +1372,12 @@ def contact_layout(dpi):
     return (0, rule - 1), blocks, (end, end + back - 1)
 
 
-def contact_drawings(dpi, registration=(0, 0, 0, 0)):
+def contact_drawings(dpi, registration=(0, 0, 0, 0), skew=None):
     """POLYDYE_CONTACT_CHECK's passes in printing order, as (drawing, direction, x): one per colour, cyan, magenta,
     yellow, CONTACT_COLUMN_MM apart (x from the first's), directions alternating. Drawn where the colour registration
-    takes each dot to the nozzle it names, so block b fires exactly positions 14b-14b+13."""
+    takes each dot to the nozzle it names, so block b fires exactly positions 14b-14b+13. The rules' dots are drawn
+    that position's skew shift (`skew`: skew_shifts(), or None) earlier, so that after the skew correction the board
+    still fires them in whole column pairs, alternate bands in turn: no more than 2 heaters a fire pulse."""
     front, blocks, back = contact_layout(dpi)
     across = (registration[1], 0, registration[3])
     out = []
@@ -1384,8 +1386,10 @@ def contact_drawings(dpi, registration=(0, 0, 0, 0)):
         for i0, i1 in (front, back):
             for i in range(i0, i1 + 1):
                 for b in range(CONTACT_BANDS):
-                    if b % 2 == (i // 2) % 2:
-                        d.bar(i, i, c, CONTACT_BAND * b - across[c], CONTACT_BAND * (b + 1) - 1 - across[c])
+                    if b % 2 != (i // 2) % 2:
+                        continue
+                    for q in range(CONTACT_BAND * b, CONTACT_BAND * (b + 1)):
+                        d.dot(i - (skew[q] if skew else 0), c, q - across[c])
         for b, (i0, i1) in enumerate(blocks):
             d.bar(i0, i1, c, CONTACT_BAND * b - across[c], CONTACT_BAND * (b + 1) - 1 - across[c])
         out.append((d, 1 if k % 2 == 0 else -1, k * CONTACT_COLUMN_MM))
@@ -3675,7 +3679,7 @@ class PolyDye:
         reg, skew = self.registration, self._skew()
         slot = heater_slot(st.get('fire_gap_words'))
         pages = [(d, direction, px, drawing_parts(d, direction, reg, skew, slot=slot))
-                 for d, direction, px in contact_drawings(self.dpi, reg)]
+                 for d, direction, px in contact_drawings(self.dpi, reg, skew)]
         built, prints, _, paper = self._paper_layout(gcmd, cmd, pages, x, y)
         need = self._check_paper_on_bed(gcmd, cmd, paper)
         pitch = 25.4 / self.dpi

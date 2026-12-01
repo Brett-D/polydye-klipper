@@ -2657,6 +2657,30 @@ class ContactCheckDrawing(unittest.TestCase):
             self.assertEqual(rule[:66], list(range(66)))
             self.assertEqual([f for f in cols[66:-34]], [band(c, b) for b in range(8) for _ in range(width)])
 
+    def test_the_rules_keep_two_heaters_a_pulse_with_skew(self):
+        # The measured nozzle_skew moves each position's dots by its own whole columns (+4 to -5 here), which would
+        # break the rules' column pairs. They are drawn that much earlier, so the board still fires them in whole
+        # pairs, alternate bands in turn; the cap drops nothing and every block still fires its own band.
+        skew = polydye.skew_shifts(0.03, 847., 300.)
+        self.assertEqual((min(skew), max(skew)), (-5, 4))
+        band = lambda c, b: frozenset((c, q) for q in range(14 * b, 14 * b + 14))
+        for c, (d, direction, x) in enumerate(polydye.contact_drawings(847., self.REG, skew)):
+            parts = polydye.drawing_parts(d, direction, self.REG, skew)
+            self.assertEqual(len(parts), 1)
+            data = parts[0][0]
+            self.assertEqual(line_loads(data), (2, 2))
+            self.assertEqual(sum(bin(b).count('1') for b in data), len(d.dots))
+            cols = [f for f in self.fired(data) if f]
+            if direction < 0:
+                cols.reverse()
+            evens = frozenset().union(*(band(c, b) for b in range(0, 8, 2)))
+            odds = frozenset().union(*(band(c, b) for b in range(1, 8, 2)))
+            self.assertEqual(cols[:66], [(evens, odds)[i // 2 % 2] for i in range(66)])
+            self.assertEqual(set(cols[-34:]), {evens, odds})
+            blocks = cols[66:-34]
+            self.assertTrue(all(any(f <= band(c, b) for b in range(8)) for f in blocks))
+            self.assertEqual([sum(len(f & band(c, b)) for f in blocks) for b in range(8)], [14 * 134] * 8)
+
 
 class CalibrationReadings(unittest.TestCase):
     """The calibration prints' readings, entered as printed, correct a simulated cartridge: a reprint reads 0."""
