@@ -2348,7 +2348,10 @@ class PolyDye:
             return
         msg = "PolyDye board: %s" % (boot_text(boot),)
         if boot['uptime_s'] >= 60 and boot['usb_detaches']:
-            msg += "; the board stayed up, so a lost connection since was USB only, not a board reset"
+            # The board only knows how long it has been up: a lost connection within that time was USB only, one
+            # before it may have been the reset itself (a late reconnect after a brownout).
+            msg += ("; a lost connection less than %s ago was USB only, not a board reset"
+                    % (duration_text(boot['uptime_s']),))
         logging.info("polydye: %s", msg)
         if boot['reason'] in UNEXPECTED_RESETS:
             self.printer.lookup_object('gcode').respond_info(msg)

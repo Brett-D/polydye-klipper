@@ -1105,9 +1105,11 @@ The board has been dropping off USB. With this add-on's bundled board firmware, 
 `POLYDYE_STATUS` shows the same on its last line. A brownout, watchdog, panic, power glitch or CPU lock-up is also
 shown in the console ("UNEXPECTED RESET").
 
-Klipper's `FIRMWARE_RESTART` doesn't restart the board, so after "Lost communication with MCU 'polydye'":
-- a long uptime and more USB drops mean only USB went (the log says so);
-- a short uptime gives the reason of the reset that did happen.
+Klipper's `FIRMWARE_RESTART` doesn't restart the board, so after "Lost communication with MCU 'polydye'" compare when
+that happened with the board's uptime:
+- lost less than its uptime ago (and with more USB drops): only USB went, not the board (the log says so, with the
+  uptime);
+- lost longer ago: the board reset, for the reason given (a reconnect can come later than the reset).
 
 The board's console `info` command shows them too.
 

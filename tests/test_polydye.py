@@ -642,13 +642,21 @@ class TestCleanup(unittest.TestCase):
         pd.printer = types.SimpleNamespace(lookup_object=lambda name: gcode)
         with self.assertLogs(level='INFO') as logs:
             pd._report_boot(0.)
-        self.assertIn("the board stayed up, so a lost connection since was USB only", logs.output[-1])
+        self.assertIn("2 times, Klipper's port closed 3 times; a lost connection less than 2h03m ago was USB only, not "
+                      "a board reset", logs.output[-1])
         self.assertEqual(said, [])
         boot.update(reason=6, uptime_s=20)
         with self.assertLogs(level='INFO'):
             pd._report_boot(0.)
         self.assertIn("UNEXPECTED RESET (task watchdog)", said[-1])
         self.assertNotIn("USB only", said[-1])
+        # A brownout, then a USB drop, and Klipper back only later: the reset stands, and only a connection lost since
+        # it counts as USB only, nothing claims the board stayed up through it.
+        boot.update(reason=9, uptime_s=754, usb_detaches=1)
+        with self.assertLogs(level='INFO'):
+            pd._report_boot(0.)
+        self.assertTrue(said[-1].endswith("UNEXPECTED RESET (brownout); a lost connection less than 12m34s ago was USB "
+                                          "only, not a board reset"), said[-1])
         # Board firmware without it, or the board gone.
         pd.query_boot_cmd = types.SimpleNamespace(send=lambda args: (_ for _ in ()).throw(RuntimeError("timeout")))
         with self.assertLogs(level='INFO'):
