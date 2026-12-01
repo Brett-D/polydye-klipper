@@ -151,6 +151,20 @@ BOOST_SETTLE = 0.15
 COLOR_BYTE_ORDER = ((8, 13, 4, 9, 0, 5, 10, 1, 6, 11, 2, 7, 12, 3),
                     (11, 2, 7, 12, 3, 8, 13, 4, 9, 0, 5, 10, 1, 6),
                     (0, 5, 10, 1, 6, 11, 2, 7, 12, 3, 8, 13, 4, 9))
+# POLYDYE_BANKTEST (board firmware with POLYDYE_SPIT_PATTERNS over BANK_PATTERN, its spit pattern): a no-motion A/B test
+# of the two fire banks for a scope or logic analyser. Position p (bit p // 14) fires on F3 (bank A, PWRA) for bits 0-3,
+# positions 0-55, and on F5 (bank B, PWRB) for bits 4-7, 56-111; p and p + 56 share a packet and data line. 30 and 86
+# (bits 2 and 6 of the same packet) are the defaults. Each column fires one position, so a fire line pulses at most once
+# a column, in that position's packet.
+BANK_PATTERN = 5
+BANK_POS_A, BANK_POS_B, BANK_REPEAT = 30, 86, 2
+BANK_LINES = ("F3 = PWRA (bus bit 10, IO48)", "F5 = PWRB (bus bit 11, IO17)")
+# polydye_boot's reset reasons (esp_reset_reason(), ESP-IDF's numbering), and those a board should never have.
+BOOT = "polydye_boot oid=%c reason=%c uptime_s=%u boots=%u prev_uptime_s=%u usb_detaches=%u port_closes=%u"
+RESET_REASONS = ('unknown', 'power-on', 'external pin (EN)', 'software (a firmware update or a stuck driver)', 'panic',
+                 'interrupt watchdog', 'task watchdog', 'other watchdog', 'deep sleep', 'brownout', 'SDIO', 'USB',
+                 'JTAG', 'eFuse error', 'power glitch', 'CPU lock-up')
+UNEXPECTED_RESETS = (4, 5, 6, 7, 9, 14, 15)
 TIMING_TOLERANCE = 0.0005  # s: planned pass duration must match the model
 STATUS_INTERVAL = 2.  # s between background status queries
 MAX_NUDGE = 5.  # mm per POLYDYE_NUDGE value; more is almost certainly a typo
@@ -181,9 +195,24 @@ class DataPortError(Exception):
     pass
 
 
+class DataPortTransient(DataPortError):
+    """A request that went wrong in transit (no reply, a reply cut short or corrupt, or the board saying the frame
+    reached it damaged): safe to send again, every request being idempotent (a PUT replaces the same pass)."""
+
+
+# Board errors that mean the frame was damaged on the way, not refused (data_port.c).
+DATA_FRAME_ERRORS = ("CRC mismatch", "bad frame", "short PUT")
+# A command's data port request (_data_request()) is tried this often, DATA_RETRY_WAIT s apart: on 2026-11-30
+# POLYDYE_UPLOAD_TEST_PASS got "no reply" three times running, the board up and on USB, then worked. The wait is
+# longer than the board's own frame timeout (3 s without a byte, data_port.c) less the reply timeout here, so a frame
+# it was still waiting to finish has been dropped by the time the next one arrives.
+DATA_RETRIES, DATA_RETRY_WAIT = 3, 1.
+
+
 def data_port_request(path, seq, ftype, payload=b"", timeout=3., rate=None):
     """One request on the board's data port (protocol in README.md, "Data port"). Returns the JSON reply. `rate`
-    (bytes/s) paces a big request's writing, in DATA_CHUNK pieces."""
+    (bytes/s) paces a big request's writing, in DATA_CHUNK pieces. A reply to another request (another seq: a late one)
+    is skipped. Raises DataPortTransient for what's worth sending again, DataPortError for a refusal."""
     import serial  # pyserial is part of klippy's environment
     ser = serial.Serial(path, 115200, timeout=timeout)
     try:
@@ -200,26 +229,30 @@ def data_port_request(path, seq, ftype, payload=b"", timeout=3., rate=None):
         else:
             ser.write(frame)
         ser.flush()
-        prev = b""
         while True:
-            c = ser.read(1)
-            if not c:
-                raise DataPortError("no reply from the PolyDye data port")
-            if prev == b"P" and c == b"D":
+            prev = b""
+            while True:
+                c = ser.read(1)
+                if not c:
+                    raise DataPortTransient("no reply from the PolyDye data port")
+                if prev == b"P" and c == b"D":
+                    break
+                prev = c
+            rhead = ser.read(6)
+            if len(rhead) != 6:
+                raise DataPortTransient("short reply")
+            rtype, rseq, length = struct.unpack("<BBI", rhead)
+            body = ser.read(length)
+            rcrc = ser.read(4)
+            if len(body) != length or len(rcrc) != 4 or \
+                    zlib.crc32(body, zlib.crc32(rhead)) & 0xffffffff != struct.unpack("<I", rcrc)[0]:
+                raise DataPortTransient("corrupt reply")
+            if rseq == seq:
                 break
-            prev = c
-        rhead = ser.read(6)
-        if len(rhead) != 6:
-            raise DataPortError("short reply")
-        rtype, rseq, length = struct.unpack("<BBI", rhead)
-        body = ser.read(length)
-        rcrc = ser.read(4)
-        if len(body) != length or len(rcrc) != 4 or \
-                zlib.crc32(body, zlib.crc32(rhead)) & 0xffffffff != struct.unpack("<I", rcrc)[0]:
-            raise DataPortError("corrupt reply")
         reply = json.loads(body.decode() or "{}")
         if rtype == DATA_ERR:
-            raise DataPortError(reply.get("error", "error"))
+            error = reply.get("error", "error")
+            raise (DataPortTransient if error in DATA_FRAME_ERRORS else DataPortError)(error)
         return reply
     finally:
         ser.close()
@@ -299,6 +332,56 @@ def cartridge_text(st):
         text += ", bus clock %s (%.3f MHz%s)" % (st['bus_clock'], st['bus_hz'] / 1e6,
                                                  ", last column measured %.3f MHz" % (measured / 1e6,)
                                                  if measured else "")
+    return text
+
+
+def nozzle_address(p, c):
+    """Where colour position p of colour c sits in a column: (packet 0-13, data line 1-3, data bit 0-7, bank 0 for A
+    (F3) or 1 for B (F5))."""
+    return COLOR_BYTE_ORDER[c][p % 14], c + 1, p // 14, p // 56
+
+
+def bank_text(colour, first, last, repeat):
+    """What a bank test fires (polydye_spit pattern BANK_PATTERN), for messages: each position's packet, data line,
+    bit and fire line, and what a scope sees on PWRA and PWRB."""
+    def where(p):
+        packet, line, bit, bank = nozzle_address(p, colour)
+        return ("position %d (packet %d of 0-13, D%d bit %d, bank %s: %s)"
+                % (p, packet, line, bit, "AB"[bank], BANK_LINES[bank]))
+    name = COLOR_NAMES[colour]
+    if first == last:
+        bank = nozzle_address(first, colour)[3]
+        return ("%s %s, every column: %s pulses once a column (in packet %d), %s stays LOW"
+                % (name, where(first), BANK_LINES[bank].split(" (")[0], nozzle_address(first, colour)[0],
+                   BANK_LINES[1 - bank].split(" (")[0]))
+    same = nozzle_address(first, colour)[0] == nozzle_address(last, colour)[0]
+    return ("%s %s, then %s, in turns of %d column%s%s: PWRA pulses in %d column%s, then PWRB in %d, and so on (one "
+            "fire pulse a column; trigger on PWRA rising)"
+            % (name, where(first), where(last), repeat, "" if repeat == 1 else "s",
+               "" if same else " (NOT the same packet)", repeat, "" if repeat == 1 else "s", repeat))
+
+
+def duration_text(s):
+    """A duration in s, for messages: 41 s, 12m05s, 3h02m."""
+    s = int(s)
+    if s < 60:
+        return "%d s" % (s,)
+    if s < 3600:
+        return "%dm%02ds" % (s // 60, s % 60)
+    return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+def boot_text(b):
+    """The board's polydye_boot answer, for messages: why it last reset, how long it has been up and its USB drops."""
+    reason = RESET_REASONS[b['reason']] if b['reason'] < len(RESET_REASONS) else "reason %d" % (b['reason'],)
+    text = "up %s since a %s reset (boot %d since power-on" % (duration_text(b['uptime_s']), reason, b['boots'])
+    if b['prev_uptime_s']:
+        text += "; the boot before ran %s" % (duration_text(b['prev_uptime_s']),)
+    text += "); since then USB dropped %d time%s, Klipper's port closed %d time%s" % (
+        b['usb_detaches'], "" if b['usb_detaches'] == 1 else "s", b['port_closes'],
+        "" if b['port_closes'] == 1 else "s")
+    if b['reason'] in UNEXPECTED_RESETS:
+        text += ". UNEXPECTED RESET (%s)" % (reason,)
     return text
 
 
@@ -1243,6 +1326,125 @@ def gap_test_drawings(dpi, nozzle_dpi, rows):
     return [(r, d, 1 if n % 2 == 0 else -1, x) for n, (r, d, x) in enumerate(out)]
 
 
+# POLYDYE_CONTACT_CHECK: on paper, which cartridge contact (pogo pin on pad) is failing (2026-11-30: a misaligned
+# interface board let only some pads through, so ink came and went with each reseat). The board can't sense contact,
+# so it prints a pad map. Every packet of a column drives S1-S5, DCLK and the fire lines the same way (the template);
+# what tells nozzles apart is their colour's data line (D1 cyan, D2 magenta, D3 yellow) and their data bit p // 14, and
+# each bit goes through its own lines: S1 frames bits 0-1, S2 2-3, S3 4-5, S4 6-7 (each S line high across its pair's
+# DCLK pulse), DCLK's pulses carry each pair, and F3 (PWRA) fires bits 0-3, F5 (PWRB) bits 4-7 after S5. In Sprite_tm's
+# latch model a DCLK pulse's fall latches the pair's even bit and the S line's fall its odd bit. So a column per colour
+# and in it a block per data bit, CONTACT_BANDS of them (positions 14b-14b+13, a 1.2 mm stripe across the pass), each
+# in its own row along the pass: a missing or pale block, row or column names the line. Each column starts with a
+# front rule (every nozzle of its colour, half of them in turn every column pair, so no fire pulse has more than 2
+# heaters and it is even all across) that leads every nozzle in and marks where the rows are, and ends with a back rule.
+CONTACT_RULE_MM, CONTACT_BACK_RULE_MM = 2., 1.
+CONTACT_BLOCK_MM, CONTACT_GAP_MM = 4., 2.
+CONTACT_COLUMN_MM = 14.
+CONTACT_BANDS, CONTACT_BAND = 8, 14
+CONTACT_MAX_Z = 5.  # spits from higher than ~5 mm mist (spit-height test, 2026-11-24)
+# The breakout's pins (the ribbon to the daughter board, numbered as on Brett's DL16 breakout) and the interface
+# board's pogo pins where known (hardware D1-D3 still open for the rest).
+CONTACT_PINS = {'S4': "1", 'S1': "2", 'D1': "3", 'S5': "4", 'CSYNC': "5", 'PWRB': "6", 'S2': "7", 'GND': "9, 16",
+                'S3': "10", 'DCLK': "11", 'D3': "12", 'D2': "14", 'PWRA': "15"}
+CONTACT_POGO = {'PWRB': "P4", 'PWRA': "P15", 'GND': "P8, P9, P16"}
+CONTACT_DATA = ('D1', 'D2', 'D3')  # cyan, magenta, yellow
+
+
+def contact_line(name):
+    """A cartridge line with its breakout pin and pogo pin where known, for messages: "PWRA (pin 15, pogo P15)"."""
+    pins = CONTACT_PINS[name]
+    text = "%s (pin%s %s" % (name, "s" if "," in pins else "", pins)
+    if name in CONTACT_POGO:
+        text += ", pogo %s" % (CONTACT_POGO[name],)
+    return text + ")"
+
+
+def contact_layout(dpi):
+    """POLYDYE_CONTACT_CHECK's rows along the pass, in drawing columns from the front edge (0): (front rule,
+    [block 0 ... block 7], back rule), each a (first, last) column pair, whole column pairs throughout."""
+    pitch = 25.4 / dpi
+    cols = lambda mm: 2 * max(1, int(round(mm / pitch / 2.)))
+    rule, block, gap, back = cols(CONTACT_RULE_MM), cols(CONTACT_BLOCK_MM), cols(CONTACT_GAP_MM), \
+        cols(CONTACT_BACK_RULE_MM)
+    blocks = [(rule + gap + b * (block + gap), rule + gap + b * (block + gap) + block - 1)
+              for b in range(CONTACT_BANDS)]
+    end = blocks[-1][1] + 1 + gap
+    return (0, rule - 1), blocks, (end, end + back - 1)
+
+
+def contact_drawings(dpi, registration=(0, 0, 0, 0), skew=None):
+    """POLYDYE_CONTACT_CHECK's passes in printing order, as (drawing, direction, x): one per colour, cyan, magenta,
+    yellow, CONTACT_COLUMN_MM apart (x from the first's), directions alternating. Drawn where the colour registration
+    takes each dot to the nozzle it names, so block b fires exactly positions 14b-14b+13. The rules' dots are drawn
+    that position's skew shift (`skew`: skew_shifts(), or None) earlier, so that after the skew correction the board
+    still fires them in whole column pairs, alternate bands in turn: no more than 2 heaters a fire pulse."""
+    front, blocks, back = contact_layout(dpi)
+    across = (registration[1], 0, registration[3])
+    out = []
+    for k, c in enumerate((CYAN, MAGENTA, YELLOW)):
+        d = PassDrawing()
+        for i0, i1 in (front, back):
+            for i in range(i0, i1 + 1):
+                for b in range(CONTACT_BANDS):
+                    if b % 2 != (i // 2) % 2:
+                        continue
+                    for q in range(CONTACT_BAND * b, CONTACT_BAND * (b + 1)):
+                        d.dot(i - (skew[q] if skew else 0), c, q - across[c])
+        for b, (i0, i1) in enumerate(blocks):
+            d.bar(i0, i1, c, CONTACT_BAND * b - across[c], CONTACT_BAND * (b + 1) - 1 - across[c])
+        out.append((d, 1 if k % 2 == 0 else -1, k * CONTACT_COLUMN_MM))
+    return out
+
+
+def contact_block(b):
+    """Block b's lines: (strobe S line, latching line in Sprite_tm's model, fire line)."""
+    strobe = "S%d" % (b // 2 + 1,)
+    latch = "DCLK pulse %d's fall" % (b // 2 + 1,) if b % 2 == 0 else "%s's fall" % (strobe,)
+    return strobe, latch, ('PWRA', 'PWRB')[b // 4]
+
+
+def contact_table(dpi, nozzle_dpi):
+    """POLYDYE_CONTACT_CHECK's legend: where each block is and the cartridge lines it needs."""
+    front, blocks, back = contact_layout(dpi)
+    pitch, band = 25.4 / dpi, CONTACT_BAND * 25.4 / nozzle_dpi
+    lines = ["PolyDye contact check legend. Seen from the front, left to right, a column per colour: cyan needs %s, "
+             "magenta %s, yellow %s. In each column, front to back: the front rule (%g mm, every nozzle), blocks 0 "
+             "to 7, the back rule. Block b fires positions 14b-14b+13 only, the b-th %.1f mm stripe from the "
+             "column's right edge, so the blocks step leftwards going back. Behind the front rule's front edge:"
+             % (contact_line('D1'), contact_line('D2'), contact_line('D3'), CONTACT_RULE_MM, band),
+             "block  positions  data bit  row (mm)    strobe       latched by (Sprite_tm's model)  fire bank"]
+    for b, (i0, i1) in enumerate(blocks):
+        strobe, latch, fire = contact_block(b)
+        lines.append("  %d    %3d-%-3d     %d        %2.0f-%2.0f      %-11s  %-30s  %s: %s"
+                     % (b, CONTACT_BAND * b, CONTACT_BAND * (b + 1) - 1, b, i0 * pitch, (i1 + 1) * pitch,
+                        contact_line(strobe), latch, "AB"[b // 4], contact_line(fire)))
+    lines.append("Every block also needs %s, %s and %s; %s comes right before every PWRB pulse. Blocks b and b + 4 "
+                 "share their packets and data line on opposite fire banks. Pogo pins of the other lines aren't "
+                 "mapped yet."
+                 % (contact_line('CSYNC'), contact_line('DCLK'), contact_line('GND'), contact_line('S5')))
+    return "\n".join(lines)
+
+
+CONTACT_HOW_TO_READ = (
+    "How to read it (missing means missing or clearly paler than the rest):\n"
+    "- One colour's whole column missing, rules too: its data pad, %s for cyan, %s magenta, %s yellow.\n"
+    "- Blocks 0-3 missing in every colour, 4-7 fine (the rules' right halves too): bank A, %s. Blocks 4-7 (the left "
+    "halves): bank B, %s, or %s.\n"
+    "- A pair missing in every colour: blocks 0-1 %s, 2-3 %s, 4-5 %s, 6-7 %s. As Sprite_tm describes the latching, "
+    "an open S line loses only its odd block (1, 3, 5 or 7).\n"
+    "- Blocks 0, 2, 4 and 6 missing in every colour, the odd ones fine: %s.\n"
+    "- Nothing at all, rules included: a line every nozzle needs, %s, %s or %s, or the boost rails; or a cold or "
+    "clogged head: PD_CLEAN, then run it again.\n"
+    "- One block missing in one colour only: those 14 nozzles of the cartridge, not a pad.\n"
+    "- Blocks that change from run to run or with each reseat: a marginal contact on the line the pattern points to: "
+    "reseat the cartridge, tap the interface board into line, run it again.\n"
+    "- Positions 0-13 (block 0) and 86-111 (most of block 6, all of 7) are outside the stock firmware's 14-85: if "
+    "only block 0 or 7 is missing, in every colour every time, compare with another cartridge before blaming a pad."
+    % (contact_line('D1'), contact_line('D2'), contact_line('D3'), contact_line('PWRA'), contact_line('PWRB'),
+       contact_line('S5'), contact_line('S1'), contact_line('S2'), contact_line('S3'), contact_line('S4'),
+       contact_line('DCLK'), contact_line('CSYNC'), contact_line('DCLK'), contact_line('GND')))
+
+
 def cfg_number(v):
     """A value as polydye.cfg gets it: at most 4 decimals, no trailing zeros (like the page's)."""
     s = ("%.4f" % (v,)).rstrip('0').rstrip('.')
@@ -1938,6 +2140,10 @@ class PolyDye:
         # The board's warm-up limits (board firmware with POLYDYE_WARM_MAX_DUTY_PPM; older: WARM_OLD_*, no duty limit).
         self.warm_max_words, self.warm_max_us, self.warm_max_s = WARM_OLD_WORDS, WARM_OLD_US, WARM_OLD_S
         self.warm_duty_ppm = None
+        # The bank test (spit pattern BANK_PATTERN), and why the board last reset (polydye_query_boot), on board
+        # firmware with them.
+        self.bank_test = False
+        self.query_boot_cmd = None
         self.set_clock_cmd = self.query_clock_cmd = None
         self.set_fire_gap_cmd = self.query_fire_gap_cmd = None  # board firmware with the fire gap
         self.fire_gap_max = None  # its longest, in bus words (POLYDYE_FIRE_GAP_MAX)
@@ -1972,6 +2178,7 @@ class PolyDye:
         gcode.register_command('POLYDYE_LEVEL', self.cmd_POLYDYE_LEVEL, desc=self.cmd_POLYDYE_LEVEL_help)
         gcode.register_command('POLYDYE_FIRE_TEST', self.cmd_POLYDYE_FIRE_TEST, desc=self.cmd_POLYDYE_FIRE_TEST_help)
         gcode.register_command('POLYDYE_SPIT', self.cmd_POLYDYE_SPIT, desc=self.cmd_POLYDYE_SPIT_help)
+        gcode.register_command('POLYDYE_BANKTEST', self.cmd_POLYDYE_BANKTEST, desc=self.cmd_POLYDYE_BANKTEST_help)
         gcode.register_command('POLYDYE_WARM', self.cmd_POLYDYE_WARM, desc=self.cmd_POLYDYE_WARM_help)
         gcode.register_command('POLYDYE_PREWARM', self.cmd_POLYDYE_PREWARM, desc=self.cmd_POLYDYE_PREWARM_help)
         gcode.register_command('POLYDYE_PRIME', self.cmd_POLYDYE_PRIME, desc=self.cmd_POLYDYE_PRIME_help)
@@ -1985,6 +2192,8 @@ class PolyDye:
         gcode.register_command('POLYDYE_ALIGN', self.cmd_POLYDYE_ALIGN, desc=self.cmd_POLYDYE_ALIGN_help)
         gcode.register_command('POLYDYE_TEST_PAGE', self.cmd_POLYDYE_TEST_PAGE,
                                desc=self.cmd_POLYDYE_TEST_PAGE_help)
+        gcode.register_command('POLYDYE_CONTACT_CHECK', self.cmd_POLYDYE_CONTACT_CHECK,
+                               desc=self.cmd_POLYDYE_CONTACT_CHECK_help)
         gcode.register_command('POLYDYE_FIRE_GAP_TEST', self.cmd_POLYDYE_FIRE_GAP_TEST,
                                desc=self.cmd_POLYDYE_FIRE_GAP_TEST_help)
         gcode.register_command('POLYDYE_OFFSET_PRINT', self.cmd_POLYDYE_OFFSET_PRINT,
@@ -2042,6 +2251,12 @@ class PolyDye:
             fmt = "polydye_set_spit_random oid=%c density=%hu repeat=%c colors=%c first=%c last=%c per_pulse=%c"
             if self.mcu.try_lookup_command(fmt) is not None:
                 self.spit_random_cmd = self.mcu.lookup_command(fmt, cq=cq)
+                # And the bank test, which takes its positions from them.
+                self.bank_test = (self.spit_run_cmd is not None
+                                  and int(constants.get('POLYDYE_SPIT_PATTERNS', 0)) > BANK_PATTERN)
+        if self.mcu.try_lookup_command("polydye_query_boot oid=%c") is not None:
+            self.query_boot_cmd = self.mcu.lookup_query_command("polydye_query_boot oid=%c", BOOT, oid=self.oid,
+                                                                cq=cq)
         # Prewarm bursts came with POLYDYE_PREWARM_WORDS (their pulse, fixed in the board firmware at 1 word).
         if 'POLYDYE_PREWARM_WORDS' in constants:
             self.prewarm_cmd = self.mcu.lookup_command(PREWARM, cq=cq)
@@ -2110,6 +2325,36 @@ class PolyDye:
     def _handle_ready(self):
         reactor = self.printer.get_reactor()
         self.status_timer = reactor.register_timer(self._status_event, reactor.NOW)
+        if getattr(self, 'query_boot_cmd', None) is not None:
+            reactor.register_callback(self._report_boot)
+
+    def _query_boot(self):
+        """The board's polydye_boot answer as a dict, or None: board firmware without it, or the board gone."""
+        if getattr(self, 'query_boot_cmd', None) is None:
+            return None
+        try:
+            params = self.query_boot_cmd.send([self.oid])
+        except Exception as e:
+            logging.info("polydye: couldn't ask the board why it last reset: %s", e)
+            return None
+        return {k: params[k] for k in ('reason', 'uptime_s', 'boots', 'prev_uptime_s', 'usb_detaches',
+                                       'port_closes')}
+
+    def _report_boot(self, eventtime):
+        # On every connect: Klipper's reset doesn't restart the board, so after a lost connection this says whether
+        # the board reset (and why) or only USB dropped. Logged; an unexpected reset is shown in the console too.
+        boot = self._query_boot()
+        if boot is None:
+            return
+        msg = "PolyDye board: %s" % (boot_text(boot),)
+        if boot['uptime_s'] >= 60 and boot['usb_detaches']:
+            # The board only knows how long it has been up: a lost connection within that time was USB only, one
+            # before it may have been the reset itself (a late reconnect after a brownout).
+            msg += ("; a lost connection less than %s ago was USB only, not a board reset"
+                    % (duration_text(boot['uptime_s']),))
+        logging.info("polydye: %s", msg)
+        if boot['reason'] in UNEXPECTED_RESETS:
+            self.printer.lookup_object('gcode').respond_info(msg)
 
     def _handle_shutdown(self):
         self.prewarm_gen += 1
@@ -2951,14 +3196,15 @@ class PolyDye:
         # with nothing cached yet.
         st = self._fresh_status()
         level = st.get('level')
+        boot = self._query_boot()
         gcmd.respond_info(
             "PolyDye: boost=%d live=%d running=%d queued=%d passes=%d late_max=%.1fus faults=%d"
-            " stored_passes=%d store_free=%dkB\n%s\n%s\npass_axis=%s %s dpi=%.0f pass_speed=%.1f%s"
+            " stored_passes=%d store_free=%dkB\n%s\n%s\npass_axis=%s %s dpi=%.0f pass_speed=%.1f%s%s"
             % (st['boost'], st['live'], st['running'], st['queued'], st['passes'], st['late_max_us'],
                st['faults'], st['store_count'], st['store_free'] // 1024, cartridge_text(st), self._prewarm_text(),
                self.pass_axis, self._offsets_text(), self.dpi, self.pass_speed,
                "\nsignal check: %s held %s, %d s left" % (level['line'], level['state'], level['remaining'])
-               if level else ""))
+               if level else "", "\nboard: %s" % (boot_text(boot),) if boot else ""))
 
     def _prewarm_text(self):
         """The last prewarm burst, for POLYDYE_STATUS."""
@@ -3145,8 +3391,18 @@ class PolyDye:
         return result['reply']
 
     def _data_request(self, ftype, payload=b"", rate=None):
-        """A data port request in a thread while Klipper's reactor keeps running (_in_thread())."""
-        return self._in_thread(lambda: self._data_sync(ftype, payload, rate))
+        """A data port request in a thread while Klipper's reactor keeps running (_in_thread()), sent again up to
+        DATA_RETRIES times in all after a transient failure (no reply, a damaged frame, the port not opening)."""
+        def attempt():
+            for n in range(1, DATA_RETRIES + 1):
+                try:
+                    return self._data_sync(ftype, payload, rate)
+                except (DataPortTransient, OSError) as e:
+                    if n == DATA_RETRIES:
+                        raise DataPortError("%s (%d tries)" % (e, DATA_RETRIES))
+                    logging.warning("polydye: data port: %s; trying again (%d of %d)", e, n + 1, DATA_RETRIES)
+                    time.sleep(DATA_RETRY_WAIT)
+        return self._in_thread(attempt)
 
     def _upload_cal(self, gcmd, cmd, passes):
         """Stores each (data, columns) of `passes` on the board as layer CAL_LAYER, passes 0, 1, ..., for the colour
@@ -3244,7 +3500,7 @@ class PolyDye:
                                      "the axis limits; choose another X, Y" % (cmd, x, y, px, py))
 
     def _run_cal(self, gcmd, cmd, st, prints, sponge, setup=None, z=None, warm=None, ink_motion=False,
-                 before_pass=None):
+                 before_pass=None, prime_all=False):
         """Prints `prints` ((pass, X, Y, direction) of layer CAL_LAYER) with live ink, after the G-code `setup` (the
         plaque), a move to `z` and, with `sponge` ((X, Z hop) of the wipe sponge), a head warm-up over the sponge: up by
         its Z hop (within the Z axis), across, warm, back over the first pass at that height and down. The warm-up has
@@ -3252,9 +3508,10 @@ class PolyDye:
         and period, then that long of the stock pattern at the template and pulse the passes print with, in the same
         board run (POLYDYE_SPIT WARM=). The passes don't warm again; with `ink_motion` they move gently
         (POLYDYE_INK_MOTION, its own: one lowered from the console before carries on afterwards, from the limits it
-        set). `before_pass(i)` runs before each print i is queued. Afterwards, also after an error, the motion limits
-        are put back, live ink goes off and the template, pulse and fire gap back as in `st` (_restore_after_test()),
-        the G-code state back, and after a plaque the hotend and the part fan are off."""
+        set). `before_pass(i)` runs before each print i is queued. `prime_all`: the prime fires every position, 0-111,
+        not only the stock pattern's 14-85 (board firmware with the random pattern's knobs). Afterwards, also after an
+        error, the motion limits are put back, live ink goes off and the template, pulse and fire gap back as in `st`
+        (_restore_after_test()), the G-code state back, and after a plaque the hotend and the part fan are off."""
         toolhead = self.printer.lookup_object('toolhead')
         run = self.printer.lookup_object('gcode').run_script_from_command
         before = (st['cartridge_template'], st['pulse_words'], st.get('fire_gap_words'))
@@ -3274,9 +3531,11 @@ class PolyDye:
                 run("G90\nG1 Z%.3f F900\nG1 X%.3f F%d" % (up, sponge[0], self.travel_speed * 60))
                 seconds, spit = warm or (min(self.warm_seconds, self.warm_max_s), 0.)
                 if spit:
-                    run("POLYDYE_SPIT SECONDS=%g WARM=%g WARM_PULSE=%d WARM_PERIOD_US=%d%s CONFIRM=1"
+                    run("POLYDYE_SPIT SECONDS=%g WARM=%g WARM_PULSE=%d WARM_PERIOD_US=%d%s%s CONFIRM=1"
                         % (spit, seconds, self.warm_pulse, self.warm_period_us,
-                           "" if None in before[:2] else " TEMPLATE=%s PULSE=%d" % before[:2]))
+                           "" if None in before[:2] else " TEMPLATE=%s PULSE=%d" % before[:2],
+                           " FIRST=0 LAST=%d" % (COLOR_POSITIONS - 1,)
+                           if prime_all and self.spit_random_cmd is not None else ""))
                 else:
                     run("POLYDYE_WARM SECONDS=%g WARM_PULSE=%d WARM_PERIOD_US=%d CONFIRM=1"
                         % (seconds, self.warm_pulse, self.warm_period_us))
@@ -3407,10 +3666,56 @@ class PolyDye:
             "page, row D)." % ("two inks, each one pass at the fire gap" if st.get('fire_gap_words') else
                                "two inks, each printed as two passes, one per fire line",))
 
-    def _paper_test_start(self, gcmd, cmd):
-        """A paper test's (the test page's, the fire gap test's) checks and settings, before anything moves: X, Y
-        (default: centred where the cartridge reaches), Z (TEST_Z), WARM (prewarm_seconds) and PRIME (prime_seconds)
-        over the wipe sponge. Returns (status, x, y, z, warm, prime, sponge: (X, Z hop) or None)."""
+    cmd_POLYDYE_CONTACT_CHECK_help = ("LIVE INK, on paper only: the cartridge contact check, a printed pad map: a "
+                                      "column per colour (its data pad), in each 8 blocks of 14 nozzles, one per data "
+                                      "bit (the S1-S4 strobes, DCLK, the PWRA and PWRB fire banks), at the stock "
+                                      "settings, centred on X, Y, at Z (1), after a WARM s warm-up and a PRIME s prime "
+                                      "of every nozzle over the wipe sponge; then a legend of which block needs "
+                                      "which pad")
+
+    def cmd_POLYDYE_CONTACT_CHECK(self, gcmd):
+        cmd = "POLYDYE_CONTACT_CHECK"
+        st, x, y, z, warm, prime, sponge = self._paper_test_start(gcmd, cmd, squares=False)
+        if z > CONTACT_MAX_Z:
+            raise gcmd.error("%s: Z=%g is too high: ink fired from more than %g mm above the paper mists into a haze, "
+                             "so the blocks wouldn't be readable" % (cmd, z, CONTACT_MAX_Z))
+        reg, skew = self.registration, self._skew()
+        slot = heater_slot(st.get('fire_gap_words'))
+        pages = [(d, direction, px, drawing_parts(d, direction, reg, skew, slot=slot))
+                 for d, direction, px in contact_drawings(self.dpi, reg, skew)]
+        built, prints, _, paper = self._paper_layout(gcmd, cmd, pages, x, y)
+        need = self._check_paper_on_bed(gcmd, cmd, paper)
+        pitch = 25.4 / self.dpi
+        seconds = warm + prime + sum(columns * pitch / self.pass_speed + 2. for _, columns in built) + 4.
+        self._upload_cal(gcmd, cmd, built)
+        gcmd.respond_info("PolyDye contact check, live ink on paper: a column per colour (%d passes) centred on "
+                          "X=%.1f Y=%.1f, Z=%.2f, at %s; about %.0f s. Lay paper over at least X %.0f-%.0f, Y "
+                          "%.0f-%.0f (its ink, X %.0f-%.0f, Y %.0f-%.0f, with %g mm to spare)"
+                          % (len(built), x, y, z, cartridge_text(dict(st, bus_hz_measured=None)), seconds, need[0],
+                             need[1], need[2], need[3], paper[0], paper[1], paper[2], paper[3], ALIGN_PAPER_MARGIN))
+        self._run_cal(gcmd, cmd, st, prints, sponge, z=z, warm=(warm, prime), ink_motion=True, prime_all=True)
+        legend = contact_table(self.dpi, self.nozzle_dpi)
+        logging.info("polydye: contact check printed at X=%.1f Y=%.1f Z=%.2f\n%s", x, y, z, legend)
+        gcmd.respond_info("PolyDye contact check done.\n%s\n%s" % (legend, CONTACT_HOW_TO_READ))
+
+    def _check_paper_on_bed(self, gcmd, cmd, paper):
+        """The paper a paper test needs, its ink `paper` (X0, X1, Y0, Y1, on the bed) with ALIGN_PAPER_MARGIN all
+        round; refuses, before anything moves, paper that would hang off the bed (the axes' range)."""
+        th = self.printer.lookup_object('toolhead').get_status(self.printer.get_reactor().monotonic())
+        lo, hi, m = th['axis_minimum'], th['axis_maximum'], ALIGN_PAPER_MARGIN
+        need = (paper[0] - m, paper[1] + m, paper[2] - m, paper[3] + m)
+        if hi.x > lo.x and hi.y > lo.y and (need[0] < lo.x or need[1] > hi.x or need[2] < lo.y or need[3] > hi.y):
+            raise gcmd.error("%s: the paper it needs, X %.0f-%.0f, Y %.0f-%.0f (its ink with %g mm to spare), would "
+                             "hang off the bed (X %.0f-%.0f, Y %.0f-%.0f); choose another X, Y"
+                             % (cmd, need[0], need[1], need[2], need[3], m, lo.x, hi.x, lo.y, hi.y))
+        return need
+
+    def _paper_test_start(self, gcmd, cmd, squares=True):
+        """A paper test's (the test page's, the fire gap test's, the contact check's) checks and settings, before
+        anything moves: X, Y (default: centred where the cartridge reaches), Z (TEST_Z), WARM (prewarm_seconds) and
+        PRIME (prime_seconds) over the wipe sponge. `squares`: it prints the test page's squares on TEST_POSITIONS,
+        which the colour registration mustn't move off the positions a job fires (the contact check fires 0-111 and
+        compensates any registration). Returns (status, x, y, z, warm, prime, sponge: (X, Z hop) or None)."""
         if self.pass_axis != 'y':
             raise gcmd.error("%s: needs pass_axis: y, like the colour prints it checks" % (cmd,))
         z = gcmd.get_float('Z', TEST_Z, minval=0.2)
@@ -3428,7 +3733,7 @@ class PolyDye:
         lo, hi = TEST_POSITIONS
         reg = self.registration
         moves = (reg[1], reg[3], 0)
-        if lo + min(moves) < JOB_NOZZLES[0] or hi + max(moves) > JOB_NOZZLES[1]:
+        if squares and (lo + min(moves) < JOB_NOZZLES[0] or hi + max(moves) > JOB_NOZZLES[1]):
             raise gcmd.error("%s: the colour registration (cyan_positions %d, yellow_positions %d) moves the page's "
                              "squares, on positions %d-%d, beyond the %d-%d the cartridge fires"
                              % (cmd, reg[1], reg[3], lo, hi, JOB_NOZZLES[0], JOB_NOZZLES[1]))
@@ -4311,6 +4616,34 @@ class PolyDye:
     def cmd_POLYDYE_SPIT(self, gcmd):
         self._spit(gcmd, "POLYDYE_SPIT", warm_only=False)
 
+    cmd_POLYDYE_BANKTEST_help = ("LIVE INK, no motion: a fire-bank A/B test for a scope or logic analyser. Fires one "
+                                 "colour (COLOR=c|m|y) at one position a column, full density, with the stock "
+                                 "template, 6-word pulse and 508 us period: BANK=A position POS_A (30; F3/PWRA), "
+                                 "BANK=B position POS_B (86; F5/PWRB, the same packet) or BANK=alt (the default) the "
+                                 "two in turns of REPEAT columns (2), for SECONDS (2); logs every setting it fires "
+                                 "with. Needs CONFIRM=1")
+
+    def cmd_POLYDYE_BANKTEST(self, gcmd):
+        cmd = "POLYDYE_BANKTEST"
+        if not getattr(self, 'bank_test', False):
+            raise gcmd.error("%s: needs newer PolyDye board firmware (the bank test); update it from the PolyDye page "
+                             "(Board firmware: Update to bundled firmware)" % (cmd,))
+        for option in ('PATTERN', 'DENSITY', 'COLORS', 'FIRST', 'LAST', 'PER_PULSE'):
+            if gcmd.get(option, None) is not None:
+                raise gcmd.error("%s: no %s here: use BANK, COLOR, POS_A, POS_B and REPEAT" % (cmd, option))
+        bank = gcmd.get('BANK', 'alt').lower()
+        if bank not in ('a', 'b', 'alt'):
+            raise gcmd.error("%s: BANK must be A, B or alt" % (cmd,))
+        colour = gcmd.get('COLOR', 'c').lower()
+        if colour not in ('c', 'm', 'y'):
+            raise gcmd.error("%s: COLOR must be one of c, m and y" % (cmd,))
+        pos_a = gcmd.get_int('POS_A', BANK_POS_A, minval=0, maxval=COLOR_POSITIONS // 2 - 1)
+        pos_b = gcmd.get_int('POS_B', BANK_POS_B, minval=COLOR_POSITIONS // 2, maxval=COLOR_POSITIONS - 1)
+        repeat = gcmd.get_int('REPEAT', BANK_REPEAT, minval=1, maxval=RANDOM_REPEAT_MAX)
+        first, last = {'a': (pos_a, pos_a), 'b': (pos_b, pos_b), 'alt': (pos_a, pos_b)}[bank]
+        self._spit(gcmd, cmd, warm_only=False, bank={'colour': "cmy".index(colour), 'first': first, 'last': last,
+                                                    'repeat': repeat})
+
     cmd_POLYDYE_CLOCK_TEST_help = "Removed in the stock-only cleanup: the bus runs only at the stock clock"
 
     def cmd_POLYDYE_CLOCK_TEST(self, gcmd):
@@ -4327,8 +4660,10 @@ class PolyDye:
     def cmd_POLYDYE_WARM(self, gcmd):
         self._spit(gcmd, "POLYDYE_WARM", warm_only=True)
 
-    def _spit(self, gcmd, cmd, warm_only):
-        """POLYDYE_SPIT, or with warm_only POLYDYE_WARM: a warm-up and no spit columns."""
+    def _spit(self, gcmd, cmd, warm_only, bank=None):
+        """POLYDYE_SPIT; with warm_only POLYDYE_WARM, a warm-up and no spit columns; with `bank` POLYDYE_BANKTEST's
+        colour, positions and repeat (the bank test pattern, with the stock pattern's template, pulse and period by
+        default)."""
         if self.spit_cmd is None:
             raise gcmd.error("%s: the PolyDye board firmware is too old; update it from the PolyDye page "
                              "(Board firmware)" % (cmd,))
@@ -4353,13 +4688,15 @@ class PolyDye:
             if wanted and self.spit_run_cmd is None:
                 raise gcmd.error("%s: %s needs newer PolyDye board firmware; update it from the PolyDye page (Board "
                                  "firmware: Update to bundled firmware)" % (cmd, option))
-        random = None if warm_only else random_settings(gcmd, cmd)
-        # The stock pattern by default, where the board has it, at the stock firmware's column period.
+        random = None if warm_only or bank else random_settings(gcmd, cmd)
+        # The stock pattern by default, where the board has it, at the stock firmware's column period. The bank test's
+        # pattern (BANK_PATTERN) has the stock period and timing too.
         stock_ok = 'stock' in self.spit_patterns
-        pattern = 'all' if warm_only else gcmd.get('PATTERN', 'stock' if stock_ok or random else 'all').lower()
+        pattern = ('all' if warm_only else 'stock' if bank
+                   else gcmd.get('PATTERN', 'stock' if stock_ok or random else 'all').lower())
         if pattern_error(pattern, SPIT_PATTERNS):
             raise gcmd.error("%s: %s" % (cmd, pattern_error(pattern, SPIT_PATTERNS)))
-        if period is None and pattern == 'stock' and stock_ok:
+        if period is None and pattern == 'stock' and (stock_ok or bank):
             period = STOCK_PERIOD_US
         # The board's column limit holds whatever the period, so a shorter period means a shorter spit.
         column_period = period or SPIT_PERIOD_US
@@ -4390,7 +4727,8 @@ class PolyDye:
         if name is not None:
             self._check_template(gcmd, cmd, name)
             if pattern == 'stock' and name.startswith('black'):
-                raise gcmd.error("%s: PATTERN=stock is for a colour cartridge template" % (cmd,))
+                raise gcmd.error("%s: %s is for a colour cartridge template"
+                                 % (cmd, "the bank test" if bank else "PATTERN=stock"))
         warm_words = warm_period = None
         if warm:
             # Bounded by the pulse length in _warm_plan, where older board firmware gets the update hint.
@@ -4400,6 +4738,13 @@ class PolyDye:
             if warm_only:
                 raise gcmd.error("POLYDYE_WARM heats every nozzle's heater with the boost on: fit the cartridge over a "
                                  "folded paper towel, then run it again with CONFIRM=1")
+            if bank:
+                raise gcmd.error("POLYDYE_BANKTEST fires %s position%s %s with live ink: hold a folded paper towel "
+                                 "under the cartridge (or take it out to watch the lines on a scope), then run it "
+                                 "again with CONFIRM=1"
+                                 % (COLOR_NAMES[bank['colour']], "" if bank['first'] == bank['last'] else "s",
+                                    bank['first'] if bank['first'] == bank['last']
+                                    else "%d and %d in turn" % (bank['first'], bank['last'])))
             raise gcmd.error("POLYDYE_SPIT fires every nozzle with live ink: hold a folded paper towel under the "
                              "cartridge, then run it again with CONFIRM=1")
         self._check_not_printing(gcmd, cmd)
@@ -4422,10 +4767,10 @@ class PolyDye:
         warm_columns = 0
         if warm:
             warm_words, warm_period, warm_columns = self._warm_plan(gcmd, cmd, warm, warm_words, warm_period)
-        pattern_no = RANDOM_PATTERN if random is not None else SPIT_PATTERNS[pattern]
+        pattern_no = BANK_PATTERN if bank else RANDOM_PATTERN if random is not None else SPIT_PATTERNS[pattern]
         pattern_text = random_text(random) if random is not None else TEST_PATTERN_TEXT[pattern]
         board = {}
-        what = "warm-up" if warm_only else "spit test"
+        what = "warm-up" if warm_only else "bank test" if bank else "spit test"
         try:
             self.testing = True
             self._live_off()
@@ -4440,7 +4785,16 @@ class PolyDye:
             board = st
             if warm:
                 gcmd.respond_info("PolyDye %s" % (warm_text(warm_columns, warm_words, warm_period),))
-            if not warm_only:
+            if bank:
+                # Everything it fires with, for the scope notes and klippy.log.
+                msg = ("PolyDye bank test: %s; %d columns %s, %.2f s; %s"
+                       % (bank_text(bank['colour'], bank['first'], bank['last'], bank['repeat']), columns,
+                          spit_rate_text(column_period), columns * column_period / 1e6, cartridge_text(st)))
+                logging.info("polydye: %s", msg)
+                gcmd.respond_info(msg)
+                self.spit_random_cmd.send([self.oid, RANDOM_FULL, bank['repeat'], 1 << bank['colour'], bank['first'],
+                                           bank['last'], 0])
+            elif not warm_only:
                 gcmd.respond_info("PolyDye spit test: %d %s columns %s, %s"
                                   % (columns, pattern_text, spit_rate_text(column_period), cartridge_text(st)))
             if random is not None:
@@ -4488,8 +4842,8 @@ class PolyDye:
         if warm_only:
             gcmd.respond_info("PolyDye warm-up done (faults=%d)%s" % (st['faults'], back))
             return
-        gcmd.respond_info("PolyDye spit test done (faults=%d): fired with %s%s" % (
-            st['faults'], cartridge_text(dict(board, bus_hz_measured=st.get('bus_hz_measured'))), back))
+        gcmd.respond_info("PolyDye %s done (faults=%d): fired with %s%s" % (
+            what, st['faults'], cartridge_text(dict(board, bus_hz_measured=st.get('bus_hz_measured'))), back))
 
     def _test_shutdown_text(self, cmd, what, warm):
         """Why Klipper shut down during a spit test or warm-up: with what the board says stopped it, if it says, and

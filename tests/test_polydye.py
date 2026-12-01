@@ -3,6 +3,8 @@
 
 This file is part of polydye-klipper (GPLv3).
 """
+import contextlib
+import json
 import math
 import os
 import re
@@ -33,6 +35,7 @@ def bare_polydye():
     pd.clean_seconds = polydye.CLEAN_S
     pd.set_fire_gap_cmd = pd.query_fire_gap_cmd = pd.fire_gap_max = pd.restore_pending = None
     pd.last_status, pd.last_heat = {}, None
+    pd.bank_test, pd.query_boot_cmd = False, None
     return pd
 
 
@@ -569,6 +572,98 @@ class TestCleanup(unittest.TestCase):
                 pd.cmd_POLYDYE_CARTRIDGE(self.gcmd(**params))
             self.assertEqual((board.gap, board.sent), (0, []), error)
 
+    def test_bank_test_fires_one_position_a_column_on_each_fire_line(self):
+        pd, board = self.make(fail_on="NOTHING")
+        board.template, board.pulse = 'black_b', 8
+        pd.bank_test = True
+        # By default: cyan positions 30 and 86 in turns of 2 columns, every 508 us for 2 s, with the stock template and
+        # pulse; full density (1024) through the random pattern's settings, the bank test pattern (5).
+        board, replies, sent = self.spit(pd, board, command='cmd_POLYDYE_BANKTEST')
+        self.assertEqual(sent, [('random', 1024, 2, 1, 30, 86, 0), ('run', 3937, polydye.BANK_PATTERN, 0, 508, 0, 0,
+                                                                     0)])
+        self.assertIn("POLYDYE_CARTRIDGE TEMPLATE=color_b_late PULSE=6", board.sent)
+        # Both in packet 4 of cyan's data line D1: 30 is bit 2 (F3, PWRA), 86 bit 6 (F5, PWRB).
+        self.assertEqual(replies[0], "PolyDye bank test: cyan position 30 (packet 4 of 0-13, D1 bit 2, bank A: F3 = "
+                                     "PWRA (bus bit 10, IO48)), then position 86 (packet 4 of 0-13, D1 bit 6, bank B: "
+                                     "F5 = PWRB (bus bit 11, IO17)), in turns of 2 columns: PWRA pulses in 2 columns, "
+                                     "then PWRB in 2, and so on (one fire pulse a column; trigger on PWRA rising); "
+                                     "3937 columns every 508 us (1969 Hz), 2.00 s; cartridge template color_b_late, "
+                                     "fire pulse 6 words = 2.10 us (72 % energy), bus clock stock (2.857 MHz)")
+        self.assertIn("PolyDye bank test done (faults=0)", replies[-1])
+        self.assertEqual((board.template, board.pulse, board.violations), ('black_b', 8, []))
+        # One bank, magenta: every column the same position.
+        _, replies, sent = self.spit(pd, board, command='cmd_POLYDYE_BANKTEST', BANK='B', COLOR='m', SECONDS=1.,
+                                     REPEAT=1)
+        self.assertEqual(sent[0], ('random', 1024, 1, 2, 86, 86, 0))
+        self.assertIn("magenta position 86 (packet 7 of 0-13, D2 bit 6, bank B: F5 = PWRB (bus bit 11, IO17)), every "
+                      "column: F5 = PWRB pulses once a column (in packet 7), F3 = PWRA stays LOW", replies[0])
+        _, _, sent = self.spit(pd, board, command='cmd_POLYDYE_BANKTEST', BANK='a', POS_A=2, COLOR='y')
+        self.assertEqual(sent[0], ('random', 1024, 2, 4, 2, 2, 0))
+        for params, error in ((dict(COLOR='cm'), "COLOR must be one of c, m and y"),
+                              (dict(BANK='both'), "BANK must be A, B or alt"),
+                              (dict(PATTERN='all'), "no PATTERN here"),
+                              (dict(CONFIRM=0), "POLYDYE_BANKTEST fires cyan positions 30 and 86 in turn with live "
+                                                "ink"),
+                              (dict(TEMPLATE='black_a'), "the bank test is for a colour cartridge template")):
+            with self.assertRaisesRegex(RuntimeError, error):
+                self.spit(pd, board, command='cmd_POLYDYE_BANKTEST', **params)
+        pd.bank_test = False
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_BANKTEST: needs newer PolyDye board firmware \\(the bank "
+                                                  "test\\)"):
+            self.spit(pd, board, command='cmd_POLYDYE_BANKTEST')
+
+    def test_nozzle_addresses_pair_the_banks(self):
+        # p and p + 56 share a packet and data line, on opposite fire lines, for every colour.
+        for c in range(3):
+            for p in range(56):
+                a, b = polydye.nozzle_address(p, c), polydye.nozzle_address(p + 56, c)
+                self.assertEqual((a[0], a[1], a[3], b[0], b[1], b[3]), (b[0], c + 1, 0, a[0], c + 1, 1))
+                self.assertEqual(b[2], a[2] + 4)
+
+    def test_boot_text(self):
+        boot = {'reason': 9, 'uptime_s': 12, 'boots': 3, 'prev_uptime_s': 2465, 'usb_detaches': 1, 'port_closes': 0}
+        self.assertEqual(polydye.boot_text(boot), "up 12 s since a brownout reset (boot 3 since power-on; the boot "
+                                                  "before ran 41m05s); since then USB dropped 1 time, Klipper's port "
+                                                  "closed 0 times. UNEXPECTED RESET (brownout)")
+        boot.update(reason=1, uptime_s=7384, boots=1, prev_uptime_s=0, usb_detaches=2, port_closes=3)
+        self.assertEqual(polydye.boot_text(boot), "up 2h03m since a power-on reset (boot 1 since power-on); since then "
+                                                  "USB dropped 2 times, Klipper's port closed 3 times")
+        boot['reason'] = 40
+        self.assertIn("since a reason 40 reset", polydye.boot_text(boot))
+
+    def test_status_and_connect_report_the_board_reset(self):
+        pd, board = self.make(fail_on="NOTHING")
+        boot = {'reason': 1, 'uptime_s': 7384, 'boots': 1, 'prev_uptime_s': 0, 'usb_detaches': 2, 'port_closes': 3}
+        pd.query_boot_cmd = types.SimpleNamespace(send=lambda args: dict(boot))
+        self.assertEqual(pd._query_boot(), boot)
+        # On connect: logged; only an unexpected reset is shown in the console too.
+        said = []
+        gcode = types.SimpleNamespace(respond_info=said.append)
+        pd.printer = types.SimpleNamespace(lookup_object=lambda name: gcode)
+        with self.assertLogs(level='INFO') as logs:
+            pd._report_boot(0.)
+        self.assertIn("2 times, Klipper's port closed 3 times; a lost connection less than 2h03m ago was USB only, not "
+                      "a board reset", logs.output[-1])
+        self.assertEqual(said, [])
+        boot.update(reason=6, uptime_s=20)
+        with self.assertLogs(level='INFO'):
+            pd._report_boot(0.)
+        self.assertIn("UNEXPECTED RESET (task watchdog)", said[-1])
+        self.assertNotIn("USB only", said[-1])
+        # A brownout, then a USB drop, and Klipper back only later: the reset stands, and only a connection lost since
+        # it counts as USB only, nothing claims the board stayed up through it.
+        boot.update(reason=9, uptime_s=754, usb_detaches=1)
+        with self.assertLogs(level='INFO'):
+            pd._report_boot(0.)
+        self.assertTrue(said[-1].endswith("UNEXPECTED RESET (brownout); a lost connection less than 12m34s ago was USB "
+                                          "only, not a board reset"), said[-1])
+        # Board firmware without it, or the board gone.
+        pd.query_boot_cmd = types.SimpleNamespace(send=lambda args: (_ for _ in ()).throw(RuntimeError("timeout")))
+        with self.assertLogs(level='INFO'):
+            self.assertIsNone(pd._query_boot())
+        pd.query_boot_cmd = None
+        self.assertIsNone(pd._query_boot())
+
     def test_fire_test_error_turns_off_and_restores(self):
         pd, board = self.make(fail_on="POLYDYE_PASS")
         with self.assertRaisesRegex(RuntimeError, "out of range"):
@@ -771,7 +866,7 @@ class TestCleanup(unittest.TestCase):
         pd.spit_run_cmd = types.SimpleNamespace(send=lambda args: sent.append(('run',) + tuple(args[1:])))
         if has_random:
             pd.spit_random_cmd = types.SimpleNamespace(send=lambda args: sent.append(('random',) + tuple(args[1:])))
-        gcmd = self.gcmd(CONFIRM=1, **params)
+        gcmd = self.gcmd(**dict(dict(CONFIRM=1), **params))
         replies = []
         gcmd.respond_info = replies.append
         getattr(pd, command)(gcmd)
@@ -2417,6 +2512,40 @@ class CalibrationDrawing(unittest.TestCase):
         # The clock doesn't move while sleep is mocked, so the waits add up.
         self.assertEqual([round(call[0][0], 1) for call in sleep.call_args_list], [1., 2., 3.])
 
+    @staticmethod
+    def board_reply(seq, body=b"{}", ftype=0x80):
+        head = struct.pack("<BBI", ftype, seq, len(body))
+        return b"PD" + head + body + struct.pack("<I", zlib.crc32(body, zlib.crc32(head)) & 0xffffffff)
+
+    def serial_replying(self, reply):
+        class Serial:
+            def __init__(self, *a, **kw):
+                self.left = bytearray(reply)
+
+            def read(self, n):
+                out, self.left[:n] = bytes(self.left[:n]), b""
+                return out
+
+            write = flush = close = lambda self, *a: None
+        return mock.patch.dict(sys.modules, serial=types.SimpleNamespace(Serial=Serial))
+
+    def test_a_late_reply_to_an_earlier_request_is_skipped(self):
+        # A reply to the try before (seq 6), then this one's (seq 7).
+        with self.serial_replying(self.board_reply(6, b'{"old": 1}') + self.board_reply(7, b'{"new": 1}')):
+            self.assertEqual(polydye.data_port_request("/dev/x", 7, polydye.DATA_HELLO), {'new': 1})
+
+    def test_what_is_worth_sending_again(self):
+        err = lambda text: self.board_reply(7, json.dumps({'error': text}).encode(), polydye.DATA_ERR)
+        for reply, error, transient in ((b"", "no reply from the PolyDye data port", True),
+                                        (self.board_reply(7)[:5], "short reply", True),
+                                        (self.board_reply(7)[:-1] + b"\0", "corrupt reply", True),
+                                        (err("CRC mismatch"), "CRC mismatch", True),
+                                        (err("no room for the pass"), "no room for the pass", False)):
+            with self.serial_replying(reply), self.assertRaises(polydye.DataPortError) as caught:
+                polydye.data_port_request("/dev/x", 7, polydye.DATA_HELLO)
+            self.assertEqual((str(caught.exception), isinstance(caught.exception, polydye.DataPortTransient)),
+                             (error, transient))
+
 
 def nozzle_fires(data, c, q):
     """How many columns of nozzle data fire colour c's nozzle position q."""
@@ -2497,6 +2626,69 @@ class TestPageDrawing(unittest.TestCase):
         q, r = np.array([[0], [7], [123456]]), np.array([[0, 5, 49, 99999]])
         self.assertEqual(polydye_post.cell_hash(q, r).tolist(),
                          [[polydye.feather_hash(int(a), int(b)) for b in r[0]] for a in q[:, 0]])
+
+
+class ContactCheckDrawing(unittest.TestCase):
+    """POLYDYE_CONTACT_CHECK's pad map: a column per colour, in it a block per data bit firing exactly its 14
+    positions, between rules of every nozzle that never put more than 2 heaters on a fire pulse."""
+
+    REG = (-34, 1, 27, 0)
+
+    @staticmethod
+    def fired(data):
+        """Each column's (colour, position) fired, in the data's order."""
+        return [frozenset((c, q) for c in range(3) for q in range(112)
+                          if data[i + polydye.COLOR_BYTE_ORDER[c][q % 14] + 14 * c] >> (q // 14) & 1)
+                for i in range(0, len(data), polydye.NOZDATA_SIZE)]
+
+    def test_each_block_fires_its_data_bit_only(self):
+        drawings = polydye.contact_drawings(847., self.REG)
+        self.assertEqual([(direction, x) for _, direction, x in drawings], [(1, 0.), (-1, 14.), (1, 28.)])
+        front, blocks, back = polydye.contact_layout(847.)
+        width = blocks[0][1] - blocks[0][0] + 1
+        self.assertEqual((front, back, width), ((0, 65), (1732, 1765), 134))
+        band = lambda c, b: frozenset((c, q) for q in range(14 * b, 14 * b + 14))
+        for c, (d, direction, x) in enumerate(drawings):
+            parts = polydye.drawing_parts(d, direction, self.REG)
+            self.assertEqual(len(parts), 1)
+            data = parts[0][0]
+            self.assertEqual(line_loads(data), (2, 2))
+            cols = [f for f in self.fired(data) if f]
+            if direction < 0:
+                cols.reverse()
+            # Front to back: the front rule, each block in turn, the back rule; nothing of the other colours.
+            evens = frozenset().union(*(band(c, b) for b in range(0, 8, 2)))
+            odds = frozenset().union(*(band(c, b) for b in range(1, 8, 2)))
+            rule = [k for k, f in enumerate(cols) if f in (evens, odds)]
+            self.assertEqual(len(rule), 66 + 34)
+            self.assertEqual({cols[k] for k in rule}, {evens, odds})
+            self.assertEqual(rule[:66], list(range(66)))
+            self.assertEqual([f for f in cols[66:-34]], [band(c, b) for b in range(8) for _ in range(width)])
+
+    def test_the_rules_keep_two_heaters_a_pulse_with_skew(self):
+        # The measured nozzle_skew moves each position's dots by its own whole columns (+4 to -5 here), which would
+        # break the rules' column pairs. They are drawn that much earlier, so the board still fires them in whole
+        # pairs, alternate bands in turn; the cap drops nothing and every block still fires its own band.
+        skew = polydye.skew_shifts(0.03, 847., 300.)
+        self.assertEqual((min(skew), max(skew)), (-5, 4))
+        band = lambda c, b: frozenset((c, q) for q in range(14 * b, 14 * b + 14))
+        for reg in (self.REG, (0, polydye.REG_MAX_POSITIONS, 0, -polydye.REG_MAX_POSITIONS)):
+            for c, (d, direction, x) in enumerate(polydye.contact_drawings(847., reg, skew)):
+                parts = polydye.drawing_parts(d, direction, reg, skew)
+                self.assertEqual(len(parts), 1)
+                data = parts[0][0]
+                self.assertEqual(line_loads(data), (2, 2))
+                self.assertEqual(sum(bin(b).count('1') for b in data), len(d.dots))
+                cols = [f for f in self.fired(data) if f]
+                if direction < 0:
+                    cols.reverse()
+                evens = frozenset().union(*(band(c, b) for b in range(0, 8, 2)))
+                odds = frozenset().union(*(band(c, b) for b in range(1, 8, 2)))
+                self.assertEqual(cols[:66], [(evens, odds)[i // 2 % 2] for i in range(66)])
+                self.assertEqual(set(cols[-34:]), {evens, odds})
+                blocks = cols[66:-34]
+                self.assertTrue(all(any(f <= band(c, b) for b in range(8)) for f in blocks))
+                self.assertEqual([sum(len(f & band(c, b)) for f in blocks) for b in range(8)], [14 * 134] * 8)
 
 
 class CalibrationReadings(unittest.TestCase):
@@ -2793,6 +2985,118 @@ class CalibrationPrints(unittest.TestCase):
         self.assertIn("8 passes (13 on the board) centred on X=120.0 Y=100.0, Z=1.00. Its ink spans X 103-137, "
                       "Y 89-111: the paper must cover that with 5 mm to spare", said)
         self.assertIn("PolyDye test page done.", self.said[-1])
+
+    def contact_check(self, setup=None, **params):
+        pd, board = self.make()
+        pd.spit_run_cmd, pd.spit_random_cmd, pd.warm_duty_ppm, pd.warm_max_s = object(), object(), 5800, 30.
+        pd.offset_x, pd.offset_y = 58.6, -8.7
+        if setup:
+            setup(pd, board)
+        pd.cmd_POLYDYE_CONTACT_CHECK(self.gcmd(**params))
+        return pd, board
+
+    def test_contact_check(self):
+        pd, board = self.contact_check(X=120., Y=100.)
+        puts = [u for u in self.uploads if u[0] == polydye.DATA_PUT]
+        self.assertEqual([struct.unpack("<HHBBH", u[1]) for u in puts],
+                         [(polydye.CAL_LAYER, n, 0, 0, 1766) for n in range(3)])
+        script = [s for s in board.sent if isinstance(s, str)]
+        passes = [s for s in script if s.startswith("POLYDYE_PASS")]
+        # Warmed, then primed with every nozzle (0-111, the blocks' too) at the stock settings, over the sponge.
+        self.assertEqual(script[:4], ["SAVE_GCODE_STATE NAME=polydye_cal", "G90\nG1 Z1.000 F900",
+                                      "G90\nG1 Z2.000 F900\nG1 X245.000 F9000",
+                                      "POLYDYE_SPIT SECONDS=0.3 WARM=6 WARM_PULSE=1 WARM_PERIOD_US=254 "
+                                      "TEMPLATE=color_b_late PULSE=6 FIRST=0 LAST=111 CONFIRM=1"])
+        self.assertEqual(script[5:7], ["POLYDYE_ENABLE LIVE=1", "POLYDYE_INK_MOTION"])
+        self.assertEqual(script[7:10], passes)
+        self.assertEqual(script[-2:], ["POLYDYE_INK_MOTION RESTORE=1", "RESTORE_GCODE_STATE NAME=polydye_cal"])
+        self.assertEqual((board.boost, board.live), (False, False))
+        fields = [dict(w.split("=") for w in s.split()[1:]) for s in passes]
+        self.assertEqual([(f['PASS'], f['DIR']) for f in fields], [("0", "1"), ("1", "-1"), ("2", "1")])
+        xs = [float(f['X']) for f in fields]
+        self.assertEqual([round(v - xs[0], 3) for v in xs], [0., 14., 28.])
+        said = [s for s in self.said if s.startswith("PolyDye contact check, live ink")][0]
+        self.assertIn("a column per colour (3 passes) centred on X=120.0 Y=100.0, Z=1.00, at cartridge template "
+                      "color_b_late, fire pulse 6 words = 2.10 us", said)
+        self.assertRegex(said, r"Lay paper over at least X 9\d-14\d, Y 6\d-13\d \(its ink, X 10\d-13\d, Y 7\d-12\d, "
+                               r"with 5 mm to spare\)")
+        self.assertTrue(self.said[-1].startswith("PolyDye contact check done.\nPolyDye contact check legend."))
+        self.assertIn("\n  4     56-69      4        28-32      S3 (pin 10)  DCLK pulse 3's fall             "
+                      "B: PWRB (pin 6, pogo P4)\n", self.said[-1])
+        self.assertIn("How to read it", self.said[-1])
+        # Board firmware without the random pattern's knobs primes with the stock pattern only.
+        pd, board = self.contact_check(lambda pd, board: setattr(pd, 'spit_random_cmd', None), X=120., Y=100.)
+        self.assertIn("POLYDYE_SPIT SECONDS=0.3 WARM=6 WARM_PULSE=1 WARM_PERIOD_US=254 TEMPLATE=color_b_late PULSE=6 "
+                      "CONFIRM=1", board.sent)
+        # Any colour registration: the map fires positions 0-111 and compensates it, so registrations that would move
+        # the test page's squares off 14-85 are fine here.
+        for reg in ((0, 4, 0, 0), (-34, 30, 27, -30)):
+            pd, board = self.contact_check(lambda pd, board, reg=reg: setattr(pd, 'registration', reg), X=120., Y=100.)
+            self.assertEqual(len([u for u in self.uploads if u[0] == polydye.DATA_PUT]), 3, reg)
+
+    def test_contact_check_refused_before_anything_is_sent(self):
+        for homed, params, setup, error in (
+                ('xyz', dict(X=120., Y=100., Z=5.5), None, r"Z=5.5 is too high"),
+                ('xy', {}, None, "home Z first"),
+                ('xyz', {}, lambda pd, board: setattr(board, 'print_state', 'printing'), "not during a print"),
+                ('xyz', {}, lambda pd, board: setattr(board, 'template', 'black_a'), "for the colour cartridge"),
+                ('xyz', dict(X=120., Y=100.), lambda pd, board: setattr(pd, 'data_port', None), "set data_port"),
+                ('xyz', dict(X=240., Y=100.), None,
+                 r"the paper it needs, X 2\d\d-2\d\d, .* would hang off the bed \(X 0-250, Y 0-235\)"),
+                ('xyz', dict(X=120., Y=100., WARM=20.), None, r"at a 254 us warm-up period")):
+            pd, board = self.make(homed)
+            pd.spit_run_cmd, pd.warm_duty_ppm, pd.warm_max_s = object(), 5800, 30.
+            pd.offset_x, pd.offset_y = 58.6, -8.7
+            if setup:
+                setup(pd, board)
+            with self.assertRaisesRegex(RuntimeError, error):
+                pd.cmd_POLYDYE_CONTACT_CHECK(self.gcmd(**params))
+            self.assertEqual((board.sent, self.uploads), ([], []), error)
+
+    def test_a_lost_data_port_reply_is_sent_again(self):
+        pd, board = self.make()
+        pd.spit_run_cmd, pd.warm_duty_ppm, pd.warm_max_s = object(), 5800, 30.
+        pd.offset_x, pd.offset_y = 58.6, -8.7
+        request = polydye.data_port_request.side_effect
+        fails = {'left': 2}
+        seqs = []
+
+        def flaky(path, seq, ftype, payload=b"", timeout=3., rate=None):
+            seqs.append(seq)
+            if ftype == polydye.DATA_PUT and fails['left']:
+                fails['left'] -= 1
+                raise polydye.DataPortTransient("no reply from the PolyDye data port")
+            return request(path, seq, ftype, payload, timeout, rate)
+        polydye.data_port_request.side_effect = flaky
+        with mock.patch.object(polydye.time, "sleep") as sleep, self.assertLogs(level="WARNING") as logs:
+            pd.cmd_POLYDYE_CONTACT_CHECK(self.gcmd(X=120., Y=100.))
+        # The third try of the first pass goes up; each try a new seq, so a late reply to one is told apart.
+        self.assertEqual(len([u for u in self.uploads if u[0] == polydye.DATA_PUT]), 3)
+        self.assertEqual(seqs, list(range(1, 7)))
+        self.assertEqual([c[0][0] for c in sleep.call_args_list if c[0][0] == polydye.DATA_RETRY_WAIT], [1., 1.])
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["polydye: data port: no reply from the PolyDye data port; trying again (%d of 3)" % n
+                          for n in (2, 3)])
+        # Three times running: refused, with how often it tried; a refusal isn't tried again.
+        for error, tries, message in ((polydye.DataPortTransient("no reply from the PolyDye data port"), 3,
+                                       r"no reply from the PolyDye data port \(3 tries\)"),
+                                      (polydye.DataPortError("no room for the pass"), 1, "no room for the pass$")):
+            pd, board = self.make()
+            pd.spit_run_cmd, pd.warm_duty_ppm, pd.warm_max_s = object(), 5800, 30.
+            pd.offset_x, pd.offset_y = 58.6, -8.7
+            puts = []
+
+            def failing(path, seq, ftype, payload=b"", timeout=3., rate=None, error=error):
+                if ftype == polydye.DATA_PUT:
+                    puts.append(seq)
+                    raise error
+                return {'cart': 'color'}
+            polydye.data_port_request.side_effect = failing
+            with mock.patch.object(polydye.time, "sleep"), self.assertLogs(level="WARNING") if tries > 1 else \
+                    contextlib.nullcontext(), self.assertRaisesRegex(RuntimeError, "POLYDYE_CONTACT_CHECK: " + message):
+                pd.cmd_POLYDYE_CONTACT_CHECK(self.gcmd(X=120., Y=100.))
+            self.assertEqual(len(puts), tries)
+            self.assertEqual(board.sent, [])
 
     def test_the_test_page_at_a_fire_gap_splits_nothing(self):
         pd, board = self.make()
