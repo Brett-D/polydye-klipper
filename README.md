@@ -539,7 +539,7 @@ If anything would print a pass wrongly, Klipper stops with a readable reason, fo
 | `POLYDYE_INK_MOTION [ACCEL=1000] [SCV=1] [RESTORE=1]` | Gentler moves for an ink block: acceleration and square corner velocity at most `ACCEL`, `SCV` (never raised), until `RESTORE=1` puts back the limits from before; a print that ends inside an ink block gets them back too. `polydye_post.py` puts it around each layer's ink |
 | `POLYDYE_JOB_END` | Stops the job's uploads and says what was printed (also done when the print ends, however it ends) |
 | `POLYDYE_CANCEL` | Drops passes that are scheduled but not started (for a cancel macro). The add-on does this itself, and turns live ink off, within 2 s of a print being cancelled or stopping with an error: the print's own `POLYDYE_ENABLE LIVE=0` never runs then (`CANCEL_PRINT` waits for the command running, such as a pass's warm-up) |
-| `POLYDYE_STATUS` | Board status: boost, live, passes printed and queued, worst column lateness, faults, stored passes, cartridge template, fire pulse, fire gap (when not 0), the last prewarm burst; and the offsets and direction trim in use |
+| `POLYDYE_STATUS` | Board status: boost, live, passes printed and queued, worst column lateness, faults, stored passes, cartridge template, fire pulse, fire gap (when not 0), the last prewarm burst; the offsets and direction trim in use; and, with this add-on's bundled board firmware, why the board last reset and how long it has been up (see "Board resets") |
 | `POLYDYE_NUDGE [X=] [Y=] [TRIM=]` | Moves where the ink lands by `X`, `Y` mm on the bed, and the ink of reverse passes by `TRIM` mm along the pass axis (each at most ±5 mm), from the next pass on. Changes `offset_x`/`offset_y` (in the opposite direction: the offset is where the cartridge is) and `direction_trim` until the next restart |
 | `POLYDYE_OFFSET [X=] [Y=] [TRIM=] [CYAN_COLUMNS=] [CYAN_POSITIONS=] [YELLOW_COLUMNS=] [YELLOW_POSITIONS=] [SKEW=] [X_TICK=] [Y_TICK=] [SAVE=]` | Sets `offset_x`, `offset_y`, `direction_trim`, the colour registration and `nozzle_skew` (`SKEW`, ±0.2) until the next restart; without arguments, shows them. `X_TICK`, `Y_TICK` are the offset print's readings: they move the ink by that many ticks and store the offsets in `polydye.cfg` (`SAVE=0`: don't). `SAVE=1` stores the others too |
 | `POLYDYE_SAVE` | Stores the offsets, direction trim, colour registration and nozzle skew in use in `polydye.cfg` (next to `printer.cfg`; the colour registration and skew once they aren't zero) |
@@ -554,6 +554,7 @@ If anything would print a pass wrongly, Klipper stops with a readable reason, fo
 | `POLYDYE_SPIT [SECONDS=2] [TEMPLATE=] [PULSE=] [PATTERN=stock\|all] [DENSITY=] [REPEAT=] [COLORS=] [FIRST=] [LAST=] [PER_PULSE=] [PERIOD_US=1000] [WARM=0] [WARM_PULSE=] [WARM_PERIOD_US=] CONFIRM=1` | **Live ink, no motion.** Fires like the stock firmware (`PATTERN=stock`, the default, with its knobs, see below) a column every 508 µs, or every nozzle (`all`) at 1 kHz, or a column every `PERIOD_US`, for `SECONDS` (at most 10, and at most 10000 columns) into a paper towel held under the cartridge, through the same waveform and safety checks as a pass, starting at least 0.1 s after the boost came on. Refused without `CONFIRM=1`, during a print (also a paused one) or with passes queued. Turns live ink off afterwards (and the boost too with older board firmware; see "Stock baseline") and puts the template and pulse back. `WARM` warms the head first, in the same board run (see below) |
 | `POLYDYE_WARM [SECONDS=2] [WARM_PULSE=] [WARM_PERIOD_US=] [TEMPLATE=] CONFIRM=1` | **Experimental, heaters on, no motion.** The head warm-up of `POLYDYE_SPIT WARM=` on its own (see below), at most 30 s |
 | `POLYDYE_REVIVE [PULSE_US=3.6] [SECONDS=3] [PERIOD_US=1000] [PER_PULSE=1] [COLORS=] [FIRST=] [LAST=] [DENSITY=] [REPEAT=1] [AT=here\|sponge] [WARM=0] [TEMPLATE=] CONFIRM=1` | **Live ink, pulses over the live limit, can burn out nozzles.** A spit with its own pulse of 3.0–5.0 µs for a head that ejects nothing within the limit (see "Head revive"), at most 3 s; the configured pulse stays as it is. Refused without `CONFIRM=1`, during a print or with passes queued |
+| `POLYDYE_BANKTEST [BANK=alt\|A\|B] [COLOR=c\|m\|y] [POS_A=30] [POS_B=86] [REPEAT=2] [SECONDS=2] [PERIOD_US=508] [TEMPLATE=] [PULSE=] CONFIRM=1` | **Live ink, no motion.** The fire-bank A/B test for a scope: one position a column at full density, bank A (F3, PWRA), bank B (F5, PWRB) or the two in turns, with the stock settings (see "Bank test") |
 | `POLYDYE_LEVEL LINE=D1\|D2\|D3\|CSYNC\|S1..S5\|DCLK [STATE=high\|low\|off]` | Signal check, **cartridge out**: holds one cartridge line at its rail voltage (`high`) or 0 V for a multimeter; `STATE=off` puts every line LOW. Needs `POLYDYE_ENABLE LIVE=0` first and nothing queued. The fire lines are never held. A line goes back to LOW after 5 minutes, or when a pass is scheduled or PolyDye turns off |
 
 Macros (Mainsail's Macros panel, while the board is plugged in):
@@ -667,6 +668,41 @@ PD_FIRE_TEST PATTERN=stock STRIPES=color_b_late:6,color_b_late:8 X=130 Y=100 Z=1
 On paper the stock pattern needs a hot head too (4 of 4 bold three-colour spits after a warm-up, hit-or-miss without):
 `WARM` on the fire test warms the head right before each stripe. 8 words every 508 µs is 2.8 µs at the stock clock,
 0.55 % heater duty.
+
+#### Bank test (scope A/B)
+
+`POLYDYE_BANKTEST` fires one nozzle position a column, so the two fire lines can be compared on a scope or logic
+analyser. Each column fires at full density, standing still, at the stock settings: color_b_late, 6 words and 508 µs
+by default. Its options are `TEMPLATE`, `PULSE`, `PERIOD_US`, `SECONDS` and `WARM`, with `POLYDYE_SPIT`'s normal limits;
+the debug override isn't needed. It needs this add-on's bundled board firmware and `CONFIRM=1`.
+
+A position's data bit is `p // 14`:
+- bits 0–3 (positions 0–55) fire on F3 (bank A, PWRA, bus bit 10, IO48);
+- bits 4–7 (positions 56–111) fire on F5 (bank B, PWRB, bus bit 11, IO17).
+
+`p` and `p + 56` share a packet and data line. The defaults, 30 and 86, are bits 2 and 6 of the same packet: packet 4
+for cyan, 7 for magenta, 10 for yellow.
+
+- `COLOR=c|m|y` (default `c`).
+- `BANK=A`: position `POS_A` (0–55, default 30) every column, so PWRA pulses once a column, in that packet, and PWRB
+  stays LOW.
+- `BANK=B`: position `POS_B` (56–111, default 86); PWRB pulses, PWRA stays LOW.
+- `BANK=alt` (default): the two in turns of `REPEAT` columns (1–16, default 2: each fires twice, as the stock
+  pattern's nozzles do), one fire pulse a column. Trigger on PWRA rising.
+
+It says, and writes to `klippy.log`, everything it fires with:
+- each position's packet, data line, bit and fire line;
+- the columns, period and length;
+- the template, pulse and bus clock, and "NOT the stock bus profile" for another profile.
+
+The board's console logs it too.
+
+```
+POLYDYE_BANKTEST CONFIRM=1                              ; cyan 30/86 in turns, 2 s
+POLYDYE_BANKTEST BANK=A SECONDS=5 CONFIRM=1             ; PWRA only, packet 4
+POLYDYE_BANKTEST BANK=B SECONDS=5 CONFIRM=1             ; PWRB only, packet 4
+POLYDYE_BANKTEST BANK=alt COLOR=m REPEAT=1 CONFIRM=1    ; magenta A, B, A, B ...
+```
 
 ### Automatic head warm-up
 
@@ -1129,6 +1165,25 @@ The CRC is zlib's CRC-32 over type, seq, length and payload. Every request gets 
 The firmware requests are refused while Klipper is using the board.
 
 Job files (`.pdj`, version 0): `b"PDJ0"`, a u32 pass count, then for each pass a u32 length and a PUT payload.
+
+## Board resets
+
+The board has been dropping off USB. With this add-on's bundled board firmware, every connect logs, in `klippy.log`
+("PolyDye board: up ..."):
+- why the board last reset (its `esp_reset_reason()`: power-on, brownout, a watchdog, panic, software, ...);
+- how long it has been up;
+- its boot number since power-on, and how long the boot before ran (from RTC memory, which every reset but a power-on
+  keeps, a brownout maybe not);
+- how often USB dropped and Klipper's port closed since that boot.
+
+`POLYDYE_STATUS` shows the same on its last line. A brownout, watchdog, panic, power glitch or CPU lock-up is also
+shown in the console ("UNEXPECTED RESET").
+
+Klipper's `FIRMWARE_RESTART` doesn't restart the board, so after "Lost communication with MCU 'polydye'":
+- a long uptime and more USB drops mean only USB went (the log says so);
+- a short uptime gives the reason of the reset that did happen.
+
+The board's console `info` command shows them too.
 
 ## Development
 

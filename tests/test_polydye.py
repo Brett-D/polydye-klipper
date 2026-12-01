@@ -39,6 +39,7 @@ def bare_polydye():
     pd.set_debug_cmd = pd.query_debug_cmd = None
     pd.debug_limits = False
     pd.spit_debug_cmd = pd.packet_idle_min = None
+    pd.bank_test, pd.query_boot_cmd = False, None
     return pd
 
 
@@ -949,6 +950,92 @@ class TestCleanup(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "PRE_US and GAP_US \\(a split pulse\\) needs newer PolyDye board "
                                                   "firmware"):
             self.spit(pd, board, SECONDS=1., PATTERN='all', PRE_US=0.6, GAP_US=0.6)
+
+    def test_bank_test_fires_one_position_a_column_on_each_fire_line(self):
+        pd, board = self.make(fail_on="NOTHING")
+        board.template, board.pulse = 'black_b', 8
+        pd.bank_test = True
+        # By default: cyan positions 30 and 86 in turns of 2 columns, every 508 us for 2 s, with the stock template and
+        # pulse; full density (1024) through the random pattern's settings, the bank test pattern (5).
+        board, replies, sent = self.spit(pd, board, command='cmd_POLYDYE_BANKTEST')
+        self.assertEqual(sent, [('random', 1024, 2, 1, 30, 86, 0), ('run', 3937, polydye.BANK_PATTERN, 0, 508, 0, 0,
+                                                                     0)])
+        self.assertIn("POLYDYE_CARTRIDGE TEMPLATE=color_b_late PULSE=6", board.sent)
+        # Both in packet 4 of cyan's data line D1: 30 is bit 2 (F3, PWRA), 86 bit 6 (F5, PWRB).
+        self.assertEqual(replies[0], "PolyDye bank test: cyan position 30 (packet 4 of 0-13, D1 bit 2, bank A: F3 = "
+                                     "PWRA (bus bit 10, IO48)), then position 86 (packet 4 of 0-13, D1 bit 6, bank B: "
+                                     "F5 = PWRB (bus bit 11, IO17)), in turns of 2 columns: PWRA pulses in 2 columns, "
+                                     "then PWRB in 2, and so on (one fire pulse a column; trigger on PWRA rising); "
+                                     "3937 columns every 508 us (1969 Hz), 2.00 s; cartridge template color_b_late, "
+                                     "fire pulse 6 words = 2.10 us (72 % energy), bus clock stock (2.857 MHz)")
+        self.assertIn("PolyDye bank test done (faults=0)", replies[-1])
+        self.assertEqual((board.template, board.pulse, board.violations), ('black_b', 8, []))
+        # One bank, magenta: every column the same position; in nov23's profile it says it isn't stock.
+        board.clock = 'nov23'
+        _, replies, sent = self.spit(pd, board, command='cmd_POLYDYE_BANKTEST', BANK='B', COLOR='m', SECONDS=1.,
+                                     REPEAT=1)
+        self.assertEqual(sent[0], ('random', 1024, 1, 2, 86, 86, 0))
+        self.assertIn("magenta position 86 (packet 7 of 0-13, D2 bit 6, bank B: F5 = PWRB (bus bit 11, IO17)), every "
+                      "column: F5 = PWRB pulses once a column (in packet 7), F3 = PWRA stays LOW", replies[0])
+        self.assertIn("(NOT the stock bus profile)", replies[0])
+        _, _, sent = self.spit(pd, board, command='cmd_POLYDYE_BANKTEST', BANK='a', POS_A=2, COLOR='y')
+        self.assertEqual(sent[0], ('random', 1024, 2, 4, 2, 2, 0))
+        for params, error in ((dict(COLOR='cm'), "COLOR must be one of c, m and y"),
+                              (dict(BANK='both'), "BANK must be A, B or alt"),
+                              (dict(PATTERN='all'), "no PATTERN here"),
+                              (dict(CONFIRM=0), "POLYDYE_BANKTEST fires cyan positions 30 and 86 in turn with live "
+                                                "ink"),
+                              (dict(TEMPLATE='black_a'), "the bank test is for a colour cartridge template")):
+            with self.assertRaisesRegex(RuntimeError, error):
+                self.spit(pd, board, command='cmd_POLYDYE_BANKTEST', **params)
+        pd.bank_test = False
+        with self.assertRaisesRegex(RuntimeError, "POLYDYE_BANKTEST: needs newer PolyDye board firmware \\(the bank "
+                                                  "test\\)"):
+            self.spit(pd, board, command='cmd_POLYDYE_BANKTEST')
+
+    def test_nozzle_addresses_pair_the_banks(self):
+        # p and p + 56 share a packet and data line, on opposite fire lines, for every colour.
+        for c in range(3):
+            for p in range(56):
+                a, b = polydye.nozzle_address(p, c), polydye.nozzle_address(p + 56, c)
+                self.assertEqual((a[0], a[1], a[3], b[0], b[1], b[3]), (b[0], c + 1, 0, a[0], c + 1, 1))
+                self.assertEqual(b[2], a[2] + 4)
+
+    def test_boot_text(self):
+        boot = {'reason': 9, 'uptime_s': 12, 'boots': 3, 'prev_uptime_s': 2465, 'usb_detaches': 1, 'port_closes': 0}
+        self.assertEqual(polydye.boot_text(boot), "up 12 s since a brownout reset (boot 3 since power-on; the boot "
+                                                  "before ran 41m05s); since then USB dropped 1 time, Klipper's port "
+                                                  "closed 0 times. UNEXPECTED RESET (brownout)")
+        boot.update(reason=1, uptime_s=7384, boots=1, prev_uptime_s=0, usb_detaches=2, port_closes=3)
+        self.assertEqual(polydye.boot_text(boot), "up 2h03m since a power-on reset (boot 1 since power-on); since then "
+                                                  "USB dropped 2 times, Klipper's port closed 3 times")
+        boot['reason'] = 40
+        self.assertIn("since a reason 40 reset", polydye.boot_text(boot))
+
+    def test_status_and_connect_report_the_board_reset(self):
+        pd, board = self.make(fail_on="NOTHING")
+        boot = {'reason': 1, 'uptime_s': 7384, 'boots': 1, 'prev_uptime_s': 0, 'usb_detaches': 2, 'port_closes': 3}
+        pd.query_boot_cmd = types.SimpleNamespace(send=lambda args: dict(boot))
+        self.assertEqual(pd._query_boot(), boot)
+        # On connect: logged; only an unexpected reset is shown in the console too.
+        said = []
+        gcode = types.SimpleNamespace(respond_info=said.append)
+        pd.printer = types.SimpleNamespace(lookup_object=lambda name: gcode)
+        with self.assertLogs(level='INFO') as logs:
+            pd._report_boot(0.)
+        self.assertIn("the board stayed up, so a lost connection since was USB only", logs.output[-1])
+        self.assertEqual(said, [])
+        boot.update(reason=6, uptime_s=20)
+        with self.assertLogs(level='INFO'):
+            pd._report_boot(0.)
+        self.assertIn("UNEXPECTED RESET (task watchdog)", said[-1])
+        self.assertNotIn("USB only", said[-1])
+        # Board firmware without it, or the board gone.
+        pd.query_boot_cmd = types.SimpleNamespace(send=lambda args: (_ for _ in ()).throw(RuntimeError("timeout")))
+        with self.assertLogs(level='INFO'):
+            self.assertIsNone(pd._query_boot())
+        pd.query_boot_cmd = None
+        self.assertIsNone(pd._query_boot())
 
     def test_status_shows_the_debug_limits(self):
         pd, board = self.make(fail_on="NOTHING")

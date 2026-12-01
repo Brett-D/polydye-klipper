@@ -186,6 +186,20 @@ BOOST_SETTLE = 0.15
 COLOR_BYTE_ORDER = ((8, 13, 4, 9, 0, 5, 10, 1, 6, 11, 2, 7, 12, 3),
                     (11, 2, 7, 12, 3, 8, 13, 4, 9, 0, 5, 10, 1, 6),
                     (0, 5, 10, 1, 6, 11, 2, 7, 12, 3, 8, 13, 4, 9))
+# POLYDYE_BANKTEST (board firmware with POLYDYE_SPIT_PATTERNS over BANK_PATTERN, its spit pattern): a no-motion A/B test
+# of the two fire banks for a scope or logic analyser. Position p (bit p // 14) fires on F3 (bank A, PWRA) for bits 0-3,
+# positions 0-55, and on F5 (bank B, PWRB) for bits 4-7, 56-111; p and p + 56 share a packet and data line. 30 and 86
+# (bits 2 and 6 of the same packet) are the defaults. Each column fires one position, so a fire line pulses at most once
+# a column, in that position's packet.
+BANK_PATTERN = 5
+BANK_POS_A, BANK_POS_B, BANK_REPEAT = 30, 86, 2
+BANK_LINES = ("F3 = PWRA (bus bit 10, IO48)", "F5 = PWRB (bus bit 11, IO17)")
+# polydye_boot's reset reasons (esp_reset_reason(), ESP-IDF's numbering), and those a board should never have.
+BOOT = "polydye_boot oid=%c reason=%c uptime_s=%u boots=%u prev_uptime_s=%u usb_detaches=%u port_closes=%u"
+RESET_REASONS = ('unknown', 'power-on', 'external pin (EN)', 'software (a firmware update or a stuck driver)', 'panic',
+                 'interrupt watchdog', 'task watchdog', 'other watchdog', 'deep sleep', 'brownout', 'SDIO', 'USB',
+                 'JTAG', 'eFuse error', 'power glitch', 'CPU lock-up')
+UNEXPECTED_RESETS = (4, 5, 6, 7, 9, 14, 15)
 TIMING_TOLERANCE = 0.0005  # s: planned pass duration must match the model
 STATUS_INTERVAL = 2.  # s between background status queries
 MAX_NUDGE = 5.  # mm per POLYDYE_NUDGE value; more is almost certainly a typo
@@ -334,6 +348,56 @@ def cartridge_text(st):
         text += ", bus clock %s (%.3f MHz%s)" % (st['bus_clock'], st['bus_hz'] / 1e6,
                                                  ", last column measured %.3f MHz" % (measured / 1e6,)
                                                  if measured else "")
+    return text
+
+
+def nozzle_address(p, c):
+    """Where colour position p of colour c sits in a column: (packet 0-13, data line 1-3, data bit 0-7, bank 0 for A
+    (F3) or 1 for B (F5))."""
+    return COLOR_BYTE_ORDER[c][p % 14], c + 1, p // 14, p // 56
+
+
+def bank_text(colour, first, last, repeat):
+    """What a bank test fires (polydye_spit pattern BANK_PATTERN), for messages: each position's packet, data line,
+    bit and fire line, and what a scope sees on PWRA and PWRB."""
+    def where(p):
+        packet, line, bit, bank = nozzle_address(p, colour)
+        return ("position %d (packet %d of 0-13, D%d bit %d, bank %s: %s)"
+                % (p, packet, line, bit, "AB"[bank], BANK_LINES[bank]))
+    name = COLOR_NAMES[colour]
+    if first == last:
+        bank = nozzle_address(first, colour)[3]
+        return ("%s %s, every column: %s pulses once a column (in packet %d), %s stays LOW"
+                % (name, where(first), BANK_LINES[bank].split(" (")[0], nozzle_address(first, colour)[0],
+                   BANK_LINES[1 - bank].split(" (")[0]))
+    same = nozzle_address(first, colour)[0] == nozzle_address(last, colour)[0]
+    return ("%s %s, then %s, in turns of %d column%s%s: PWRA pulses in %d column%s, then PWRB in %d, and so on (one "
+            "fire pulse a column; trigger on PWRA rising)"
+            % (name, where(first), where(last), repeat, "" if repeat == 1 else "s",
+               "" if same else " (NOT the same packet)", repeat, "" if repeat == 1 else "s", repeat))
+
+
+def duration_text(s):
+    """A duration in s, for messages: 41 s, 12m05s, 3h02m."""
+    s = int(s)
+    if s < 60:
+        return "%d s" % (s,)
+    if s < 3600:
+        return "%dm%02ds" % (s // 60, s % 60)
+    return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+def boot_text(b):
+    """The board's polydye_boot answer, for messages: why it last reset, how long it has been up and its USB drops."""
+    reason = RESET_REASONS[b['reason']] if b['reason'] < len(RESET_REASONS) else "reason %d" % (b['reason'],)
+    text = "up %s since a %s reset (boot %d since power-on" % (duration_text(b['uptime_s']), reason, b['boots'])
+    if b['prev_uptime_s']:
+        text += "; the boot before ran %s" % (duration_text(b['prev_uptime_s']),)
+    text += "); since then USB dropped %d time%s, Klipper's port closed %d time%s" % (
+        b['usb_detaches'], "" if b['usb_detaches'] == 1 else "s", b['port_closes'],
+        "" if b['port_closes'] == 1 else "s")
+    if b['reason'] in UNEXPECTED_RESETS:
+        text += ". UNEXPECTED RESET (%s)" % (reason,)
     return text
 
 
@@ -2050,6 +2114,10 @@ class PolyDye:
         # The debug spit (polydye_spit_debug: split pulses and shorter columns), on board firmware with it, and its
         # fewest idle words a packet (POLYDYE_PACKET_IDLE_MIN).
         self.spit_debug_cmd = self.packet_idle_min = None
+        # The bank test (spit pattern BANK_PATTERN), and why the board last reset (polydye_query_boot), on board
+        # firmware with them.
+        self.bank_test = False
+        self.query_boot_cmd = None
         self.set_clock_cmd = self.query_clock_cmd = None
         self.bus_clocks = ('stock',)  # the bus profiles' clocks the board offers (CLOCK_CONSTANTS)
         self.set_fire_gap_cmd = self.query_fire_gap_cmd = None  # board firmware with the fire gap
@@ -2085,6 +2153,7 @@ class PolyDye:
         gcode.register_command('POLYDYE_LEVEL', self.cmd_POLYDYE_LEVEL, desc=self.cmd_POLYDYE_LEVEL_help)
         gcode.register_command('POLYDYE_FIRE_TEST', self.cmd_POLYDYE_FIRE_TEST, desc=self.cmd_POLYDYE_FIRE_TEST_help)
         gcode.register_command('POLYDYE_SPIT', self.cmd_POLYDYE_SPIT, desc=self.cmd_POLYDYE_SPIT_help)
+        gcode.register_command('POLYDYE_BANKTEST', self.cmd_POLYDYE_BANKTEST, desc=self.cmd_POLYDYE_BANKTEST_help)
         gcode.register_command('POLYDYE_REVIVE', self.cmd_POLYDYE_REVIVE, desc=self.cmd_POLYDYE_REVIVE_help)
         gcode.register_command('POLYDYE_DEBUG', self.cmd_POLYDYE_DEBUG, desc=self.cmd_POLYDYE_DEBUG_help)
         gcode.register_command('POLYDYE_WARM', self.cmd_POLYDYE_WARM, desc=self.cmd_POLYDYE_WARM_help)
@@ -2162,6 +2231,12 @@ class PolyDye:
             fmt = "polydye_set_spit_random oid=%c density=%hu repeat=%c colors=%c first=%c last=%c per_pulse=%c"
             if self.mcu.try_lookup_command(fmt) is not None:
                 self.spit_random_cmd = self.mcu.lookup_command(fmt, cq=cq)
+                # And the bank test, which takes its positions from them.
+                self.bank_test = (self.spit_run_cmd is not None
+                                  and int(constants.get('POLYDYE_SPIT_PATTERNS', 0)) > BANK_PATTERN)
+        if self.mcu.try_lookup_command("polydye_query_boot oid=%c") is not None:
+            self.query_boot_cmd = self.mcu.lookup_query_command("polydye_query_boot oid=%c", BOOT, oid=self.oid,
+                                                                cq=cq)
         # Prewarm bursts came with POLYDYE_PREWARM_WORDS (their pulse, fixed in the board firmware at 1 word).
         if 'POLYDYE_PREWARM_WORDS' in constants:
             self.prewarm_cmd = self.mcu.lookup_command(PREWARM, cq=cq)
@@ -2261,6 +2336,33 @@ class PolyDye:
     def _handle_ready(self):
         reactor = self.printer.get_reactor()
         self.status_timer = reactor.register_timer(self._status_event, reactor.NOW)
+        if getattr(self, 'query_boot_cmd', None) is not None:
+            reactor.register_callback(self._report_boot)
+
+    def _query_boot(self):
+        """The board's polydye_boot answer as a dict, or None: board firmware without it, or the board gone."""
+        if getattr(self, 'query_boot_cmd', None) is None:
+            return None
+        try:
+            params = self.query_boot_cmd.send([self.oid])
+        except Exception as e:
+            logging.info("polydye: couldn't ask the board why it last reset: %s", e)
+            return None
+        return {k: params[k] for k in ('reason', 'uptime_s', 'boots', 'prev_uptime_s', 'usb_detaches',
+                                       'port_closes')}
+
+    def _report_boot(self, eventtime):
+        # On every connect: Klipper's reset doesn't restart the board, so after a lost connection this says whether
+        # the board reset (and why) or only USB dropped. Logged; an unexpected reset is shown in the console too.
+        boot = self._query_boot()
+        if boot is None:
+            return
+        msg = "PolyDye board: %s" % (boot_text(boot),)
+        if boot['uptime_s'] >= 60 and boot['usb_detaches']:
+            msg += "; the board stayed up, so a lost connection since was USB only, not a board reset"
+        logging.info("polydye: %s", msg)
+        if boot['reason'] in UNEXPECTED_RESETS:
+            self.printer.lookup_object('gcode').respond_info(msg)
 
     def _handle_shutdown(self):
         self.prewarm_gen += 1
@@ -3110,15 +3212,17 @@ class PolyDye:
         st = self._fresh_status()
         level = st.get('level')
         debug = self._query_debug()
+        boot = self._query_boot()
         gcmd.respond_info(
             "PolyDye: boost=%d live=%d running=%d queued=%d passes=%d late_max=%.1fus faults=%d"
-            " stored_passes=%d store_free=%dkB%s\n%s\n%s\npass_axis=%s %s dpi=%.0f pass_speed=%.1f%s%s"
+            " stored_passes=%d store_free=%dkB%s\n%s\n%s\npass_axis=%s %s dpi=%.0f pass_speed=%.1f%s%s%s"
             % (st['boost'], st['live'], st['running'], st['queued'], st['passes'], st['late_max_us'],
                st['faults'], st['store_count'], st['store_free'] // 1024,
                "" if debug is None else " debug=%s" % ("on" if debug else "off"), cartridge_text(st),
                self._prewarm_text(), self.pass_axis, self._offsets_text(), self.dpi, self.pass_speed,
                "\nsignal check: %s held %s, %d s left" % (level['line'], level['state'], level['remaining'])
-               if level else "", "\nfiring limits: %s" % (self._limits_text(),) if debug else ""))
+               if level else "", "\nfiring limits: %s" % (self._limits_text(),) if debug else "",
+               "\nboard: %s" % (boot_text(boot),) if boot else ""))
 
     def _prewarm_text(self):
         """The last prewarm burst, for POLYDYE_STATUS."""
@@ -4502,6 +4606,34 @@ class PolyDye:
     def cmd_POLYDYE_SPIT(self, gcmd):
         self._spit(gcmd, "POLYDYE_SPIT", warm_only=False)
 
+    cmd_POLYDYE_BANKTEST_help = ("LIVE INK, no motion: a fire-bank A/B test for a scope or logic analyser. Fires one "
+                                 "colour (COLOR=c|m|y) at one position a column, full density, with the stock "
+                                 "template, 6-word pulse and 508 us period: BANK=A position POS_A (30; F3/PWRA), "
+                                 "BANK=B position POS_B (86; F5/PWRB, the same packet) or BANK=alt (the default) the "
+                                 "two in turns of REPEAT columns (2), for SECONDS (2); logs every setting it fires "
+                                 "with. Normal limits; needs CONFIRM=1")
+
+    def cmd_POLYDYE_BANKTEST(self, gcmd):
+        cmd = "POLYDYE_BANKTEST"
+        if not getattr(self, 'bank_test', False):
+            raise gcmd.error("%s: needs newer PolyDye board firmware (the bank test); update it from the PolyDye page "
+                             "(Board firmware: Update to bundled firmware)" % (cmd,))
+        for option in ('PATTERN', 'DENSITY', 'COLORS', 'FIRST', 'LAST', 'PER_PULSE'):
+            if gcmd.get(option, None) is not None:
+                raise gcmd.error("%s: no %s here: use BANK, COLOR, POS_A, POS_B and REPEAT" % (cmd, option))
+        bank = gcmd.get('BANK', 'alt').lower()
+        if bank not in ('a', 'b', 'alt'):
+            raise gcmd.error("%s: BANK must be A, B or alt" % (cmd,))
+        colour = gcmd.get('COLOR', 'c').lower()
+        if colour not in ('c', 'm', 'y'):
+            raise gcmd.error("%s: COLOR must be one of c, m and y" % (cmd,))
+        pos_a = gcmd.get_int('POS_A', BANK_POS_A, minval=0, maxval=COLOR_POSITIONS // 2 - 1)
+        pos_b = gcmd.get_int('POS_B', BANK_POS_B, minval=COLOR_POSITIONS // 2, maxval=COLOR_POSITIONS - 1)
+        repeat = gcmd.get_int('REPEAT', BANK_REPEAT, minval=1, maxval=RANDOM_REPEAT_MAX)
+        first, last = {'a': (pos_a, pos_a), 'b': (pos_b, pos_b), 'alt': (pos_a, pos_b)}[bank]
+        self._spit(gcmd, cmd, warm_only=False, bank={'colour': "cmy".index(colour), 'first': first, 'last': last,
+                                                    'repeat': repeat})
+
     cmd_POLYDYE_CLOCK_TEST_help = "Removed in the stock-only cleanup: the bus runs only at the stock clock"
 
     def cmd_POLYDYE_CLOCK_TEST(self, gcmd):
@@ -4633,9 +4765,11 @@ class PolyDye:
                        "; longer pulses need the debug limits (%s)" % (DEBUG_HINT,)))
         return None
 
-    def _spit(self, gcmd, cmd, warm_only, revive=False):
+    def _spit(self, gcmd, cmd, warm_only, revive=False, bank=None):
         """POLYDYE_SPIT; with warm_only POLYDYE_WARM, a warm-up and no spit columns; with revive POLYDYE_REVIVE, a spit
-        of the random pattern with its own longer pulse (REVIVE_*), standing here or at the wipe sponge."""
+        of the random pattern with its own longer pulse (REVIVE_*), standing here or at the wipe sponge; with `bank`
+        POLYDYE_BANKTEST's colour, positions and repeat (the bank test pattern, with the stock pattern's template,
+        pulse and period by default)."""
         if self.spit_cmd is None:
             raise gcmd.error("%s: the PolyDye board firmware is too old; update it from the PolyDye page "
                              "(Board firmware)" % (cmd,))
@@ -4703,15 +4837,16 @@ class PolyDye:
             if wanted and self.spit_run_cmd is None:
                 raise gcmd.error("%s: %s needs newer PolyDye board firmware; update it from the PolyDye page (Board "
                                  "firmware: Update to bundled firmware)" % (cmd, option))
-        random = None if warm_only else random_settings(gcmd, cmd, REVIVE_RANDOM if revive else None)
+        random = None if warm_only or bank else random_settings(gcmd, cmd, REVIVE_RANDOM if revive else None)
         # The stock pattern by default, where the board has it, at the stock firmware's column period. A revive fires
-        # the random pattern (PATTERN=stock with knobs), every SPIT_PERIOD_US by default.
+        # the random pattern (PATTERN=stock with knobs), every SPIT_PERIOD_US by default. The bank test's pattern
+        # (BANK_PATTERN) has the stock period and timing too.
         stock_ok = 'stock' in self.spit_patterns
-        pattern = ('all' if warm_only else 'stock' if revive
+        pattern = ('all' if warm_only else 'stock' if revive or bank
                    else gcmd.get('PATTERN', 'stock' if stock_ok or random else 'all').lower())
         if pattern_error(pattern, SPIT_PATTERNS):
             raise gcmd.error("%s: %s" % (cmd, pattern_error(pattern, SPIT_PATTERNS)))
-        if period is None and pattern == 'stock' and stock_ok and not revive:
+        if period is None and pattern == 'stock' and (stock_ok or bank) and not revive:
             period = STOCK_PERIOD_US
         # The board's column limit holds whatever the period, so a shorter period means a shorter spit.
         column_period = period or SPIT_PERIOD_US
@@ -4753,7 +4888,8 @@ class PolyDye:
             self._check_template(gcmd, cmd, name)
             if pattern == 'stock' and name.startswith('black'):
                 raise gcmd.error("%s: %s is for a colour cartridge template"
-                                 % (cmd, "the head revive" if revive else "PATTERN=stock"))
+                                 % (cmd, "the head revive" if revive else "the bank test" if bank
+                                    else "PATTERN=stock"))
         warm_words = warm_period = None
         if warm:
             # Bounded by the pulse length in _warm_plan, where older board firmware gets the update hint.
@@ -4774,6 +4910,13 @@ class PolyDye:
                                  "limit, with live ink (they can burn out heaters): hold a folded paper towel under "
                                  "the cartridge, then run it again with CONFIRM=1"
                                  % (pulse_us(own_words, hz), PULSE_MAX_US))
+            if bank:
+                raise gcmd.error("POLYDYE_BANKTEST fires %s position%s %s with live ink: hold a folded paper towel "
+                                 "under the cartridge (or take it out to watch the lines on a scope), then run it "
+                                 "again with CONFIRM=1"
+                                 % (COLOR_NAMES[bank['colour']], "" if bank['first'] == bank['last'] else "s",
+                                    bank['first'] if bank['first'] == bank['last']
+                                    else "%d and %d in turn" % (bank['first'], bank['last'])))
             raise gcmd.error("POLYDYE_SPIT fires every nozzle with live ink: hold a folded paper towel under the "
                              "cartridge, then run it again with CONFIRM=1")
         self._check_not_printing(gcmd, cmd)
@@ -4839,10 +4982,10 @@ class PolyDye:
         if warm:
             warm_words, warm_period, warm_columns = self._warm_plan(gcmd, cmd, warm, warm_words, warm_period,
                                                                     debug=True)
-        pattern_no = RANDOM_PATTERN if random is not None else SPIT_PATTERNS[pattern]
+        pattern_no = (BANK_PATTERN if bank else RANDOM_PATTERN if random is not None else SPIT_PATTERNS[pattern])
         pattern_text = random_text(random) if random is not None else TEST_PATTERN_TEXT[pattern]
         board = {}
-        what = "warm-up" if warm_only else "head revive" if revive else "spit test"
+        what = "warm-up" if warm_only else "head revive" if revive else "bank test" if bank else "spit test"
         back = None
         try:
             self.testing = True
@@ -4870,13 +5013,26 @@ class PolyDye:
                                      "; DEBUG LIMITS" if self.debug_limits else ""))
             elif own_words:
                 us = pulse_us(own_words, hz)
-                gcmd.respond_info("PolyDye spit test: %d %s columns %s, with its own %d-word pulses of %.2f us "
+                gcmd.respond_info("PolyDye %s: %d %s columns %s, with its own %d-word pulses of %.2f us "
                                   "(%.0f %% energy; DEBUG LIMITS, the live limit is %.1f us), %s"
-                                  % (columns, pattern_text, spit_rate_text(column_period), own_words, us,
-                                     pulse_energy_pct(us), PULSE_MAX_US, cartridge_text(st)))
+                                  % (what, columns, "bank test" if bank else pattern_text,
+                                     spit_rate_text(column_period), own_words, us, pulse_energy_pct(us), PULSE_MAX_US,
+                                     cartridge_text(st)))
+            elif bank:
+                pass
             elif not warm_only:
                 gcmd.respond_info("PolyDye spit test: %d %s columns %s, %s"
                                   % (columns, pattern_text, spit_rate_text(column_period), cartridge_text(st)))
+            if bank:
+                # Everything it fires with, for the scope notes and klippy.log.
+                msg = ("PolyDye bank test: %s; %d columns %s, %.2f s; %s%s"
+                       % (bank_text(bank['colour'], bank['first'], bank['last'], bank['repeat']), columns,
+                          spit_rate_text(column_period), columns * column_period / 1e6, cartridge_text(st),
+                          "" if st.get('bus_clock') in (None, 'stock') else " (NOT the stock bus profile)"))
+                logging.info("polydye: %s", msg)
+                gcmd.respond_info(msg)
+                self.spit_random_cmd.send([self.oid, RANDOM_FULL, bank['repeat'], 1 << bank['colour'], bank['first'],
+                                           bank['last'], 0])
             if random is not None:
                 self.spit_random_cmd.send([self.oid, random['density'], random['repeat'], random['colors'],
                                            random['first'], random['last'], random['per_pulse']])
@@ -4948,8 +5104,8 @@ class PolyDye:
         if warm_only:
             gcmd.respond_info("PolyDye warm-up done (faults=%d)%s" % (st['faults'], back))
             return
-        gcmd.respond_info("PolyDye spit test done (faults=%d): fired with %s%s" % (
-            st['faults'], cartridge_text(dict(board, bus_hz_measured=st.get('bus_hz_measured'))), back))
+        gcmd.respond_info("PolyDye %s done (faults=%d): fired with %s%s" % (
+            what, st['faults'], cartridge_text(dict(board, bus_hz_measured=st.get('bus_hz_measured'))), back))
 
     def _test_shutdown_text(self, cmd, what, warm):
         """Why Klipper shut down during a spit test or warm-up: with what the board says stopped it, if it says, and
