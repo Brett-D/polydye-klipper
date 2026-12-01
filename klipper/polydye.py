@@ -3675,7 +3675,7 @@ class PolyDye:
 
     def cmd_POLYDYE_CONTACT_CHECK(self, gcmd):
         cmd = "POLYDYE_CONTACT_CHECK"
-        st, x, y, z, warm, prime, sponge = self._paper_test_start(gcmd, cmd)
+        st, x, y, z, warm, prime, sponge = self._paper_test_start(gcmd, cmd, squares=False)
         if z > CONTACT_MAX_Z:
             raise gcmd.error("%s: Z=%g is too high: ink fired from more than %g mm above the paper mists into a haze, "
                              "so the blocks wouldn't be readable" % (cmd, z, CONTACT_MAX_Z))
@@ -3710,10 +3710,12 @@ class PolyDye:
                              % (cmd, need[0], need[1], need[2], need[3], m, lo.x, hi.x, lo.y, hi.y))
         return need
 
-    def _paper_test_start(self, gcmd, cmd):
-        """A paper test's (the test page's, the fire gap test's) checks and settings, before anything moves: X, Y
-        (default: centred where the cartridge reaches), Z (TEST_Z), WARM (prewarm_seconds) and PRIME (prime_seconds)
-        over the wipe sponge. Returns (status, x, y, z, warm, prime, sponge: (X, Z hop) or None)."""
+    def _paper_test_start(self, gcmd, cmd, squares=True):
+        """A paper test's (the test page's, the fire gap test's, the contact check's) checks and settings, before
+        anything moves: X, Y (default: centred where the cartridge reaches), Z (TEST_Z), WARM (prewarm_seconds) and
+        PRIME (prime_seconds) over the wipe sponge. `squares`: it prints the test page's squares on TEST_POSITIONS,
+        which the colour registration mustn't move off the positions a job fires (the contact check fires 0-111 and
+        compensates any registration). Returns (status, x, y, z, warm, prime, sponge: (X, Z hop) or None)."""
         if self.pass_axis != 'y':
             raise gcmd.error("%s: needs pass_axis: y, like the colour prints it checks" % (cmd,))
         z = gcmd.get_float('Z', TEST_Z, minval=0.2)
@@ -3731,7 +3733,7 @@ class PolyDye:
         lo, hi = TEST_POSITIONS
         reg = self.registration
         moves = (reg[1], reg[3], 0)
-        if lo + min(moves) < JOB_NOZZLES[0] or hi + max(moves) > JOB_NOZZLES[1]:
+        if squares and (lo + min(moves) < JOB_NOZZLES[0] or hi + max(moves) > JOB_NOZZLES[1]):
             raise gcmd.error("%s: the colour registration (cyan_positions %d, yellow_positions %d) moves the page's "
                              "squares, on positions %d-%d, beyond the %d-%d the cartridge fires"
                              % (cmd, reg[1], reg[3], lo, hi, JOB_NOZZLES[0], JOB_NOZZLES[1]))

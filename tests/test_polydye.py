@@ -2672,22 +2672,23 @@ class ContactCheckDrawing(unittest.TestCase):
         skew = polydye.skew_shifts(0.03, 847., 300.)
         self.assertEqual((min(skew), max(skew)), (-5, 4))
         band = lambda c, b: frozenset((c, q) for q in range(14 * b, 14 * b + 14))
-        for c, (d, direction, x) in enumerate(polydye.contact_drawings(847., self.REG, skew)):
-            parts = polydye.drawing_parts(d, direction, self.REG, skew)
-            self.assertEqual(len(parts), 1)
-            data = parts[0][0]
-            self.assertEqual(line_loads(data), (2, 2))
-            self.assertEqual(sum(bin(b).count('1') for b in data), len(d.dots))
-            cols = [f for f in self.fired(data) if f]
-            if direction < 0:
-                cols.reverse()
-            evens = frozenset().union(*(band(c, b) for b in range(0, 8, 2)))
-            odds = frozenset().union(*(band(c, b) for b in range(1, 8, 2)))
-            self.assertEqual(cols[:66], [(evens, odds)[i // 2 % 2] for i in range(66)])
-            self.assertEqual(set(cols[-34:]), {evens, odds})
-            blocks = cols[66:-34]
-            self.assertTrue(all(any(f <= band(c, b) for b in range(8)) for f in blocks))
-            self.assertEqual([sum(len(f & band(c, b)) for f in blocks) for b in range(8)], [14 * 134] * 8)
+        for reg in (self.REG, (0, polydye.REG_MAX_POSITIONS, 0, -polydye.REG_MAX_POSITIONS)):
+            for c, (d, direction, x) in enumerate(polydye.contact_drawings(847., reg, skew)):
+                parts = polydye.drawing_parts(d, direction, reg, skew)
+                self.assertEqual(len(parts), 1)
+                data = parts[0][0]
+                self.assertEqual(line_loads(data), (2, 2))
+                self.assertEqual(sum(bin(b).count('1') for b in data), len(d.dots))
+                cols = [f for f in self.fired(data) if f]
+                if direction < 0:
+                    cols.reverse()
+                evens = frozenset().union(*(band(c, b) for b in range(0, 8, 2)))
+                odds = frozenset().union(*(band(c, b) for b in range(1, 8, 2)))
+                self.assertEqual(cols[:66], [(evens, odds)[i // 2 % 2] for i in range(66)])
+                self.assertEqual(set(cols[-34:]), {evens, odds})
+                blocks = cols[66:-34]
+                self.assertTrue(all(any(f <= band(c, b) for b in range(8)) for f in blocks))
+                self.assertEqual([sum(len(f & band(c, b)) for f in blocks) for b in range(8)], [14 * 134] * 8)
 
 
 class CalibrationReadings(unittest.TestCase):
@@ -3027,6 +3028,11 @@ class CalibrationPrints(unittest.TestCase):
         pd, board = self.contact_check(lambda pd, board: setattr(pd, 'spit_random_cmd', None), X=120., Y=100.)
         self.assertIn("POLYDYE_SPIT SECONDS=0.3 WARM=6 WARM_PULSE=1 WARM_PERIOD_US=254 TEMPLATE=color_b_late PULSE=6 "
                       "CONFIRM=1", board.sent)
+        # Any colour registration: the map fires positions 0-111 and compensates it, so registrations that would move
+        # the test page's squares off 14-85 are fine here.
+        for reg in ((0, 4, 0, 0), (-34, 30, 27, -30)):
+            pd, board = self.contact_check(lambda pd, board, reg=reg: setattr(pd, 'registration', reg), X=120., Y=100.)
+            self.assertEqual(len([u for u in self.uploads if u[0] == polydye.DATA_PUT]), 3, reg)
 
     def test_contact_check_refused_before_anything_is_sent(self):
         for homed, params, setup, error in (
